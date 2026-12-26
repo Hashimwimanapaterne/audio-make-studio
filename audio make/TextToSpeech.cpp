@@ -23,6 +23,7 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include "BatchPlanner.h"
 #include <thread>
 
 #pragma comment(lib, "comctl32.lib")
@@ -5489,6 +5490,77 @@ namespace
 		}
 	};
 
+	constexpr size_t ScenesPerBatch = 20;
+
+	// Keeps Windows from sleeping while this thread is generating.
+	struct StayAwake
+	{
+		StayAwake() { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
+		~StayAwake() { SetThreadExecutionState(ES_CONTINUOUS); }
+	};
+
+	// The last few kilobytes of a log, where FFmpeg reports what went wrong.
+	std::wstring ReadLogTail(HANDLE file)
+	{
+		LARGE_INTEGER size{};
+		if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return L"";
+		const DWORD amount = static_cast<DWORD>((std::min)(size.QuadPart, static_cast<LONGLONG>(4096)));
+		LARGE_INTEGER offset{};
+		offset.QuadPart = size.QuadPart - amount;
+		std::vector<char> bytes(amount);
+		DWORD bytesRead = 0;
+		if (!SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) ||
+			!ReadFile(file, bytes.data(), amount, &bytesRead, nullptr) || bytesRead == 0) return L"";
+		const int length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytesRead), nullptr, 0);
+		if (length <= 0) return L"";
+		std::wstring text(static_cast<size_t>(length), L'\0');
+		MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytesRead), text.data(), length);
+		return text;
+	}
+
+	HRESULT RunFfmpegCommand(const std::wstring& command, const std::wstring& workingDirectory,
+		const std::wstring& logPath, std::wstring& processError)
+	{
+		if (command.size() >= 32767)
+		{
+			processError = L"The FFmpeg command is too long. Use shorter folder and file names.";
+			return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+		}
+		SECURITY_ATTRIBUTES security{ sizeof(security), nullptr, TRUE };
+		HANDLE log = CreateFileW(logPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, &security,
+			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (log == INVALID_HANDLE_VALUE)
+		{
+			processError = L"Could not create the FFmpeg log file.";
+			return HRESULT_FROM_WIN32(GetLastError());
+		}
+		STARTUPINFOW startup{};
+		startup.cb = sizeof(startup);
+		startup.dwFlags = STARTF_USESTDHANDLES;
+		startup.hStdOutput = log;
+		startup.hStdError = log;
+		PROCESS_INFORMATION process{};
+		std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+		mutableCommand.push_back(L'\0');
+		if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+			workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &process))
+		{
+			const HRESULT error = HRESULT_FROM_WIN32(GetLastError());
+			CloseHandle(log);
+			processError = L"Could not start FFmpeg.";
+			return error;
+		}
+		DWORD exitCode = 1;
+		const bool finished = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+			GetExitCodeProcess(process.hProcess, &exitCode);
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+		const HRESULT result = finished && exitCode == 0 ? S_OK : HRESULT_FROM_WIN32(ERROR_PROCESS_ABORTED);
+		if (FAILED(result)) processError = ReadLogTail(log);
+		CloseHandle(log);
+		return result;
+	}
+
 	HRESULT CreateYouTubeVideo(HWND owner, const std::wstring& ffmpegExecutable, const std::wstring& wavPath,
 		const std::wstring& narration, const std::vector<VideoScene>& scenes, const std::vector<double>& sceneTimingWeights,
 		const std::wstring& backgroundAudioPath, const std::vector<AudioTrack>& additionalAudioTracks,
@@ -5679,15 +5751,22 @@ namespace
 		std::wstring renderWorkingDirectory = sceneWorkingDirectory;
 		std::wstring baseCommand = buildBaseCommand(*renderScenes, renderWorkingDirectory);
 
-		std::wostringstream filterGraph;
-		for (size_t i = 0; i < scenes.size(); ++i)
+		auto pictureFilters = [&](const VideoScene& scene)
 		{
-			const int zoomPercent = static_cast<int>((std::clamp)(scenes[i].zoom, 1.0, 2.0) * 100.0);
-			filterGraph << L"[" << firstSceneInput + i << L":v]scale=" << frameWidth << L":" << frameHeight
+			const int zoomPercent = static_cast<int>((std::clamp)(scene.zoom, 1.0, 2.0) * 100.0);
+			std::wostringstream filters;
+			filters << L"scale=" << frameWidth << L":" << frameHeight
 				<< L":force_original_aspect_ratio=increase,crop=" << frameWidth << L":" << frameHeight
 				<< L",scale=trunc(iw*" << zoomPercent << L"/100/2)*2:trunc(ih*" << zoomPercent << L"/100/2)*2,crop="
 				<< frameWidth << L":" << frameHeight << L",eq=brightness=" << std::fixed << std::setprecision(2)
-				<< (std::clamp)(scenes[i].brightness, -1.0, 1.0);
+				<< (std::clamp)(scene.brightness, -1.0, 1.0);
+			return filters.str();
+		};
+		std::wostringstream filterGraph;
+		filterGraph << std::fixed;
+		for (size_t i = 0; i < scenes.size(); ++i)
+		{
+			filterGraph << L"[" << firstSceneInput + i << L":v]" << pictureFilters(scenes[i]);
 			if (scenes[i].isVideo && scenes[i].trimEndSeconds > scenes[i].trimStartSeconds)
 				filterGraph << L",tpad=stop_mode=clone:stop_duration=" << (std::max)(0.0,
 					sceneDurations[i] - (scenes[i].trimEndSeconds - scenes[i].trimStartSeconds));
@@ -5721,6 +5800,8 @@ namespace
 			filterGraph << L"concat=n=" << scenes.size() << L":v=1:a=0[concatenated];";
 			lastVideoLabel = L"concatenated";
 		}
+		const size_t captionGraphStart = filterGraph.str().size();
+		const std::wstring captionInputLabel = L"[" + lastVideoLabel + L"]";
 		const wchar_t* captionPrimaryColor = captionColor == 1 ? L"&H0000FFFF&" : L"&H00FFFFFF&";
 		filterGraph << L"[" << lastVideoLabel << L"]subtitles=filename='"
 			<< EscapeFilterPath(captionPath)
@@ -5752,6 +5833,7 @@ namespace
 			filterGraph << L";[captioned]subtitles=filename='" << EscapeFilterPath(titleAssPath) << L"'[video]";
 		}
 		else filterGraph << L";[captioned]null[video]";
+		const size_t audioGraphStart = filterGraph.str().size();
 		if (!audioTracks.empty())
 		{
 			if (normalizeAudio)
@@ -5916,21 +5998,7 @@ namespace
 					nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 				if (logFile != INVALID_HANDLE_VALUE)
 				{
-					const DWORD logSize = GetFileSize(logFile, nullptr);
-					if (logSize > 0 && logSize < 32768)
-					{
-						std::vector<char> bytes(logSize);
-						DWORD bytesRead = 0;
-						if (ReadFile(logFile, bytes.data(), logSize, &bytesRead, nullptr) && bytesRead > 0)
-						{
-							const int length = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytesRead), nullptr, 0);
-							if (length > 0)
-							{
-								processError.resize(static_cast<size_t>(length));
-								MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytesRead), processError.data(), length);
-							}
-						}
-					}
+					processError = ReadLogTail(logFile);
 					CloseHandle(logFile);
 				}
 			}
@@ -5939,11 +6007,116 @@ namespace
 			return result;
 		};
 
+		// Long timelines: render a few scenes at a time, then join the parts without re-encoding.
+		const std::wstring partsFolder = outputPath + L".parts";
+		auto runBatched = [&](const std::wstring& encoderOptions, const std::wstring& encoderName, std::wstring& processError) -> HRESULT
+		{
+			std::vector<BatchScene> batchScenes;
+			for (size_t i = 0; i < scenes.size(); ++i)
+			{
+				const VideoScene& scene = scenes[i];
+				batchScenes.push_back({ QuoteWindowsArgument(scene.path), scene.isVideo, scene.trimStartSeconds,
+					scene.trimEndSeconds, pictureFilters(scene), sceneDurations[i] });
+			}
+			const std::wstring transitionName = transition == L"wipeleft" || transition == L"smoothleft" ? transition : L"fade";
+			const std::vector<RenderBatch> batches = PlanRenderBatches(batchScenes, transitionDuration,
+				transitionName, renderDuration, ScenesPerBatch);
+			if (!CreateDirectoryW(partsFolder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+			{
+				processError = L"Could not create the temporary folder " + partsFolder;
+				return HRESULT_FROM_WIN32(GetLastError());
+			}
+			std::vector<std::wstring> temporaryFiles;
+			auto cleanUp = [&]()
+			{
+				for (const auto& file : temporaryFiles) DeleteFileW(file.c_str());
+				RemoveDirectoryW(partsFolder.c_str());
+			};
+			auto writeText = [&](const std::wstring& path, const std::wstring& text)
+			{
+				temporaryFiles.push_back(path);
+				const std::string utf8 = ToUtf8(text);
+				std::ofstream file(path, std::ios::binary | std::ios::trunc);
+				file.write(utf8.data(), static_cast<std::streamsize>(utf8.size()));
+				file.close();
+				return !utf8.empty() && static_cast<bool>(file);
+			};
+			// The caption and title filters, fed from the batch instead of the full timeline.
+			const std::wstring fullGraph = filterGraph.str();
+			const std::wstring captionGraph = fullGraph.substr(captionGraphStart + captionInputLabel.size(),
+				audioGraphStart - captionGraphStart - captionInputLabel.size());
+			const ULONGLONG startTime = GetTickCount64();
+			std::wstring partList;
+			for (size_t index = 0; index < batches.size(); ++index)
+			{
+				const RenderBatch& batch = batches[index];
+				const std::wstring name = L"part" + std::to_wstring(index) + L".mp4";
+				const std::wstring partPath = partsFolder + L"\\" + name;
+				const std::wstring scriptPath = partsFolder + L"\\part" + std::to_wstring(index) + L".txt";
+				std::wostringstream graph;
+				// Whole frame numbers put captions on exactly the same frames as a single pass.
+				graph << batch.graph << L";[batch]settb=1/30,setpts=N+" << batch.firstFrame << L"," << captionGraph << L";[video]setpts=PTS-STARTPTS[part]";
+				temporaryFiles.push_back(partPath);
+				if (!writeText(scriptPath, graph.str()))
+				{
+					processError = L"Could not write a temporary filter file. Check free disk space.";
+					cleanUp();
+					return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+				}
+				const std::wstring command = QuoteWindowsArgument(ffmpegExecutable) + L" -y" + batch.inputs +
+					L" -/filter_complex " + QuoteWindowsArgument(scriptPath) + L" -map \"[part]\" -an -r 30 -pix_fmt yuv420p " +
+					encoderOptions + L" -frames:v " + std::to_wstring(batch.frames) + L" " + QuoteWindowsArgument(partPath);
+				const double elapsed = static_cast<double>(GetTickCount64() - startTime) / 1000.0;
+				PostVideoProgress(owner, encoderName + L" part " + std::to_wstring(index + 1) + L"/" + std::to_wstring(batches.size()),
+					static_cast<unsigned int>(index * 100 / batches.size()),
+					index ? FormatRemainingTime(elapsed * (batches.size() - index) / index) : std::wstring(L"calculating"),
+					FormatRemainingTime(elapsed));
+				HRESULT result = RunFfmpegCommand(command, renderWorkingDirectory, logPath, processError);
+				// One retry covers a passing problem without losing the finished parts.
+				if (FAILED(result)) result = RunFfmpegCommand(command, renderWorkingDirectory, logPath, processError);
+				if (FAILED(result))
+				{
+					processError = L"Part " + std::to_wstring(index + 1) + L" of " + std::to_wstring(batches.size()) +
+						L" failed.\r\n" + processError;
+					cleanUp();
+					return result;
+				}
+				partList += L"file '" + name + L"'\n";
+			}
+
+			PostVideoStatus(owner, L"Stage 2/3: Joining the parts and adding audio...");
+			const std::wstring listPath = partsFolder + L"\\parts.txt";
+			const std::wstring audioScriptPath = partsFolder + L"\\audio.txt";
+			if (!writeText(listPath, partList) || !writeText(audioScriptPath, fullGraph.substr(audioGraphStart + 1)))
+			{
+				processError = L"Could not write the temporary join files. Check free disk space.";
+				cleanUp();
+				return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+			}
+			std::wstring command = QuoteWindowsArgument(ffmpegExecutable) + L" -y -i " + QuoteWindowsArgument(wavPath);
+			for (const auto& track : audioTracks)
+				command += L" -stream_loop -1 -i " + QuoteWindowsArgument(track.path);
+			command += L" -f concat -safe 0 -i " + QuoteWindowsArgument(listPath) +
+				L" -/filter_complex " + QuoteWindowsArgument(audioScriptPath) +
+				L" -map " + std::to_wstring(audioTracks.size() + 1) + L":v -map \"[audio]\" -c:v copy -c:a aac -b:a 192k" +
+				L" -movflags +faststart -t " + std::to_wstring(renderDuration) + L" " + QuoteWindowsArgument(outputPath);
+			const HRESULT result = RunFfmpegCommand(command, L"", logPath, processError);
+			cleanUp();
+			if (SUCCEEDED(result)) DeleteFileW(logPath.c_str());
+			return result;
+		};
+		auto render = [&](const std::wstring& encoderOptions, const std::wstring& encoderName, std::wstring& processError) -> HRESULT
+		{
+			return scenes.size() > ScenesPerBatch
+				? runBatched(encoderOptions, encoderName, processError)
+				: runEncoder(encoderOptions, encoderName, processError);
+		};
+
 		std::wstring qsvError;
 		HRESULT result = E_FAIL;
 		if (preferHardwareEncoder)
 		{
-			result = runEncoder(GetOptimalEncoderOptions(true, g_performanceSettings.renderProfile), L"Quick Sync GPU", qsvError);
+			result = render(GetOptimalEncoderOptions(true, g_performanceSettings.renderProfile), L"Quick Sync GPU", qsvError);
 			usedHardwareEncoder = SUCCEEDED(result);
 		}
 		if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE))
@@ -5961,7 +6134,7 @@ namespace
 				PostVideoStatus(owner, L"Quick Sync GPU unavailable; retrying with CPU encoding...");
 			}
 			std::wstring cpuError;
-			result = runEncoder(GetOptimalEncoderOptions(false, g_performanceSettings.renderProfile), L"CPU", cpuError);
+			result = render(GetOptimalEncoderOptions(false, g_performanceSettings.renderProfile), L"CPU", cpuError);
 			if (FAILED(result))
 			{
 				errorMessage = preferHardwareEncoder
@@ -6331,6 +6504,7 @@ namespace
 
 	DWORD WINAPI GenerateVideoWorker(void* parameter)
 	{
+		const StayAwake stayAwake;
 		std::unique_ptr<VideoGenerationTask> task(static_cast<VideoGenerationTask*>(parameter));
 		const ULONGLONG totalStart = GetTickCount64();
 		task->result = S_OK;
@@ -7591,6 +7765,7 @@ namespace
 
 	DWORD WINAPI GenerateAudioWorker(void* parameter)
 	{
+		const StayAwake stayAwake;
 		std::unique_ptr<AudioGenerationTask> task(static_cast<AudioGenerationTask*>(parameter));
 		SetEncodingProcessPriority();  // Set high priority for encoding performance
 		try
