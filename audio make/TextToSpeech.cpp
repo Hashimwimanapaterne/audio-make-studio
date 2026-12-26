@@ -24,6 +24,7 @@
 #include <mutex>
 #include <condition_variable>
 #include "BatchPlanner.h"
+#include "CaptionTimings.h"
 #include <thread>
 
 #pragma comment(lib, "comctl32.lib")
@@ -3247,10 +3248,40 @@ namespace
 		return utf8;
 	}
 
+	std::wstring CaptionTimingsPath(const std::wstring& wavPath)
+	{
+		return wavPath + L".captions.srt";
+	}
+
+	std::vector<CaptionCue> ReadCaptionTimings(const std::wstring& path)
+	{
+		std::ifstream file(path, std::ios::binary);
+		if (!file) return {};
+		return ParseCaptions(std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()));
+	}
+
+	// True when the timings saved with this WAV exist and cover its whole length.
+	bool HasScriptCaptions(const std::wstring& wavPath, double audioDuration)
+	{
+		const std::vector<CaptionCue> cues = ReadCaptionTimings(CaptionTimingsPath(wavPath));
+		return !cues.empty() && std::abs(cues.back().end - audioDuration) < 1.0;
+	}
+
+	// True when the first file is missing or older than the second.
+	bool IsOlderThan(const std::wstring& path, const std::wstring& other)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA first{}, second{};
+		if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &first)) return true;
+		if (!GetFileAttributesExW(other.c_str(), GetFileExInfoStandard, &second)) return false;
+		return CompareFileTime(&first.ftLastWriteTime, &second.ftLastWriteTime) < 0;
+	}
+
+
 	HRESULT RunPiper(HWND owner, const std::wstring& executable, const std::wstring& modelPath,
 		const std::wstring& text, const std::wstring& outputPath, int rate,
 		std::wstring& failedStep, std::wstring& errorDetail)
 	{
+		DeleteFileW(CaptionTimingsPath(outputPath).c_str());
 		if (executable.empty() || modelPath.empty())
 		{
 			return E_INVALIDARG;
@@ -5606,7 +5637,21 @@ namespace
 			errorMessage = L"The selected custom caption file is missing or empty: " + captionPath;
 			return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 		}
-		if (!useCustomCaptions && (forceCaptionAlignment || !FileMeetsMinimumSize(captionPath, 20)))
+		// Timings saved during speech generation use the script's own words, so Whisper is not needed.
+		// Captions edited after that are newer and are kept.
+		const bool scriptCaptions = !useCustomCaptions && HasScriptCaptions(wavPath, audioDuration);
+		if (scriptCaptions && (forceCaptionAlignment || !FileMeetsMinimumSize(captionPath, 20) ||
+			IsOlderThan(captionPath, CaptionTimingsPath(wavPath))))
+		{
+			if (!CopyFileW(CaptionTimingsPath(wavPath).c_str(), captionPath.c_str(), FALSE))
+			{
+				errorMessage = L"Could not write the caption file: " + captionPath;
+				return HRESULT_FROM_WIN32(GetLastError());
+			}
+			whisperWasSkipped = true;
+			PostVideoStatus(owner, L"Stage 1/3: Captions taken from your script.");
+		}
+		else if (!useCustomCaptions && !scriptCaptions && (forceCaptionAlignment || !FileMeetsMinimumSize(captionPath, 20)))
 		{
 			const HRESULT alignmentResult = RunWhisperAlignment(owner, wavPath, captionPath, errorMessage,
 				whisperElapsedMilliseconds);
@@ -6597,7 +6642,10 @@ namespace
 			task->result = E_FAIL;
 		}
 		if ((task->generateNarration || task->cleanupWavAfterExport) && SUCCEEDED(task->result) && !task->wavPath.empty())
+		{
 			DeleteFileW(task->wavPath.c_str());
+			DeleteFileW(CaptionTimingsPath(task->wavPath).c_str());
+		}
 		task->totalElapsedMilliseconds = GetTickCount64() - totalStart;
 		VideoGenerationTask* completedTask = task.release();
 		if (!PostMessageW(completedTask->owner, VideoCompleteMessage, 0, reinterpret_cast<LPARAM>(completedTask)))
@@ -7115,7 +7163,7 @@ namespace
 			L"; video render: " + FormatRemainingTime(static_cast<double>(task->renderElapsedMilliseconds) / 1000.0) +
 			L"; package/thumbnail: " + FormatRemainingTime(static_cast<double>(task->packageElapsedMilliseconds) / 1000.0) + L".\n"
 			L"Total export time: " + FormatRemainingTime(static_cast<double>(task->totalElapsedMilliseconds) / 1000.0) + L".\n\n"
-			L"Whisper transcribes the generated speech for captions; review names and numbers, as recognition can make mistakes. Also review the title/description and media credits before publishing.";
+			L"Captions are generated automatically; review their timing, names and numbers. Also review the title/description and media credits before publishing.";
 		if (!task->packageWarning.empty())
 		{
 			completion += L"\n\n" + task->packageWarning;
@@ -7200,6 +7248,7 @@ namespace
 		bool useCpu, bool useOpenVino, int openVinoModel, bool podcastMode,
 		const std::wstring& hostVoice, const std::wstring& guestVoice, const std::wstring& langCode)
 	{
+		DeleteFileW(CaptionTimingsPath(outputPath).c_str());
 		const std::wstring folder = GetKokoroDirectory();
 		const std::wstring python = folder + (useOpenVino ? L"\\python-openvino\\python.exe" : L"\\python\\python.exe");
 		const std::wstring workerPath = folder + L"\\KokoroWorker.py";
@@ -7411,6 +7460,7 @@ namespace
 	HRESULT RunKinyarwanda(HWND owner, const std::wstring& text, const std::wstring& outputPath,
 		int rate, std::wstring& failedStep, std::wstring& errorDetail)
 	{
+		DeleteFileW(CaptionTimingsPath(outputPath).c_str());
 		const std::wstring folder = GetKinyarwandaDirectory();
 		const std::wstring modelFolder = folder + L"\\model";
 		const std::wstring python = folder + L"\\python\\python.exe";
@@ -7460,6 +7510,7 @@ namespace
 		DWORD hostEngine, DWORD guestEngine, DWORD hostVoice, DWORD guestVoice,
 		std::wstring& failedStep, std::wstring& errorDetail)
 	{
+		DeleteFileW(CaptionTimingsPath(outputPath).c_str());
 		std::vector<PodcastSegment> segments;
 		if (!ParsePodcastSegments(text, segments, errorDetail))
 		{
@@ -7468,6 +7519,9 @@ namespace
 		}
 		std::vector<std::vector<short>> turns;
 		std::vector<DWORD> pausesAfterFrames;
+		std::vector<CaptionCue> podcastCues;
+		bool everyTurnTimed = true;
+		double turnStart = 0.0;
 		turns.reserve(segments.size());
 		pausesAfterFrames.reserve(segments.size());
 		wchar_t temporaryFolder[MAX_PATH]{};
@@ -7522,16 +7576,29 @@ namespace
 				}
 				else
 				{
+					const std::vector<CaptionCue> cues = ReadCaptionTimings(CaptionTimingsPath(segmentPath));
+					everyTurnTimed = everyTurnTimed && !cues.empty();
+					for (const CaptionCue& cue : cues)
+						podcastCues.push_back({ cue.start + turnStart, cue.end + turnStart, cue.text });
+					turnStart += (audio.size() + segments[index].pauseAfterFrames) / 24000.0;
 					turns.push_back(std::move(audio));
 					pausesAfterFrames.push_back(segments[index].pauseAfterFrames);
 				}
 			}
 			DeleteFileW(segmentPath.c_str());
+			DeleteFileW(CaptionTimingsPath(segmentPath).c_str());
 			if (FAILED(result)) return result;
 		}
 		failedStep = L"Combining the podcast speaker turns into a WAV file";
 		if (!WritePodcastWave(outputPath, turns, pausesAfterFrames))
 			return HRESULT_FROM_WIN32(GetLastError() == ERROR_SUCCESS ? ERROR_WRITE_FAULT : GetLastError());
+		// The last turn has no pause after it. Turns made with Piper have no timings, so Whisper is used then.
+		if (everyTurnTimed && !podcastCues.empty())
+		{
+			const std::string srt = FormatCaptions(podcastCues);
+			std::ofstream captions(CaptionTimingsPath(outputPath), std::ios::binary | std::ios::trunc);
+			captions.write(srt.data(), static_cast<std::streamsize>(srt.size()));
+		}
 		return S_OK;
 	}
 

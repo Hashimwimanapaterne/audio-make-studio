@@ -72,6 +72,49 @@ def speech_segments(text, podcast, default_voice, host_voice, guest_voice):
 	return segments
 
 
+def caption_lines(text, max_chars=80):
+	lines = []
+	current = ""
+	for word in text.split():
+		if current and len(current) + len(word) + 1 > max_chars:
+			lines.append(current)
+			current = word
+		else:
+			current = (current + " " + word).strip()
+		if current.endswith((".", "!", "?")) and len(current) >= 20:
+			lines.append(current)
+			current = ""
+	if current:
+		lines.append(current)
+	return lines
+
+
+def srt_time(seconds):
+	milliseconds = int(round(seconds * 1000))
+	hours, milliseconds = divmod(milliseconds, 3600000)
+	minutes, milliseconds = divmod(milliseconds, 60000)
+	secs, milliseconds = divmod(milliseconds, 1000)
+	return f"{hours:02}:{minutes:02}:{secs:02},{milliseconds:03}"
+
+
+def write_captions(path, chunks):
+	"""chunks is a list of (text, seconds) in the order the audio was written."""
+	cues = []
+	start = 0.0
+	for text, seconds in chunks:
+		lines = caption_lines(text)
+		total = sum(len(line) for line in lines)
+		position = start
+		for line in lines:
+			end = position + seconds * len(line) / total
+			cues.append((position, end, line))
+			position = end
+		start += seconds
+	with open(path, "w", encoding="utf-8") as output:
+		for number, (begin, end, line) in enumerate(cues, 1):
+			output.write(f"{number}\n{srt_time(begin)} --> {srt_time(end)}\n{line}\n\n")
+
+
 def run_openvino(args, text):
 	import soundfile as sf
 	from optimum.intel.openvino import OVModelForTextToSpeechSeq2Seq
@@ -82,6 +125,7 @@ def run_openvino(args, text):
 	chunks = [(chunk, voice) for segment, voice in segments for chunk in split_text(segment)]
 	if not chunks:
 		raise ValueError("The text produced no speech batches")
+	timings = []
 	with sf.SoundFile(args.output, mode="w", samplerate=24000, channels=1, subtype="PCM_16") as output:
 		for completed, (chunk, voice) in enumerate(chunks, 1):
 			inputs = model.preprocess_input(chunk, voice=voice, lang_code=args.lang)
@@ -89,8 +133,11 @@ def run_openvino(args, text):
 			samples = audio.detach().cpu().numpy().astype(np.float32).reshape(-1)
 			if samples.size == 0:
 				raise RuntimeError("OpenVINO Kokoro returned an empty audio segment")
-			output.write(apply_speed(samples, args.speed))
+			samples = apply_speed(samples, args.speed)
+			output.write(samples)
+			timings.append((chunk, samples.size / 24000))
 			print(f"PROGRESS {completed} {len(chunks)}", flush=True)
+	write_captions(args.output + ".captions.srt", timings)
 
 
 def run_onnx(args, text):
@@ -107,8 +154,10 @@ def run_onnx(args, text):
 
 	async def synthesize(engine):
 		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
-		total = sum(len(engine._prepare(segment, voice, args.speed, args.lang, False, 0.25, 0.1)[2])
-			for segment, voice in segments)
+		chunks = [(chunk, voice) for segment, voice in segments for chunk in split_text(segment)]
+		total = sum(len(engine._prepare(chunk, voice, args.speed, args.lang, False, 0.25, 0.1)[2])
+			for chunk, voice in chunks)
+		timings = []
 		if total < 1:
 			raise ValueError("The text produced no speech batches")
 		with wave.open(args.output, "wb") as output:
@@ -116,15 +165,19 @@ def run_onnx(args, text):
 			output.setsampwidth(2)
 			output.setframerate(24000)
 			completed = 0
-			for segment, voice in segments:
+			for chunk, voice in chunks:
+				frames = 0
 				async for samples, sample_rate in engine.create_stream(
-						segment, voice, speed=args.speed, lang=args.lang):
+						chunk, voice, speed=args.speed, lang=args.lang):
 					if sample_rate != 24000:
 						raise RuntimeError("Kokoro returned an unsupported sample rate")
 					pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
 					output.writeframes(pcm.tobytes())
+					frames += pcm.size
 					completed += 1
 					print(f"PROGRESS {completed} {total}", flush=True)
+				timings.append((chunk, frames / 24000))
+		write_captions(args.output + ".captions.srt", timings)
 
 	providers = ort.get_available_providers()
 	if "CPUExecutionProvider" not in providers:

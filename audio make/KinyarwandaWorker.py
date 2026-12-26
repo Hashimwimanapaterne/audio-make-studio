@@ -44,6 +44,49 @@ def change_speed(samples, speed):
 	return np.interp(positions, np.arange(samples.size), samples).astype(np.float32)
 
 
+def caption_lines(text, max_chars=80):
+	lines = []
+	current = ""
+	for word in text.split():
+		if current and len(current) + len(word) + 1 > max_chars:
+			lines.append(current)
+			current = word
+		else:
+			current = (current + " " + word).strip()
+		if current.endswith((".", "!", "?")) and len(current) >= 20:
+			lines.append(current)
+			current = ""
+	if current:
+		lines.append(current)
+	return lines
+
+
+def srt_time(seconds):
+	milliseconds = int(round(seconds * 1000))
+	hours, milliseconds = divmod(milliseconds, 3600000)
+	minutes, milliseconds = divmod(milliseconds, 60000)
+	secs, milliseconds = divmod(milliseconds, 1000)
+	return f"{hours:02}:{minutes:02}:{secs:02},{milliseconds:03}"
+
+
+def write_captions(path, chunks):
+	"""chunks is a list of (text, seconds) in the order the audio was written."""
+	cues = []
+	start = 0.0
+	for text, seconds in chunks:
+		lines = caption_lines(text)
+		total = sum(len(line) for line in lines)
+		position = start
+		for line in lines:
+			end = position + seconds * len(line) / total
+			cues.append((position, end, line))
+			position = end
+		start += seconds
+	with open(path, "w", encoding="utf-8") as output:
+		for number, (begin, end, line) in enumerate(cues, 1):
+			output.write(f"{number}\n{srt_time(begin)} --> {srt_time(end)}\n{line}\n\n")
+
+
 def main():
 	parser = argparse.ArgumentParser()
 	parser.add_argument("--model", required=True)
@@ -69,6 +112,7 @@ def main():
 	if not sample_rate or sample_rate <= 0:
 		raise RuntimeError("The Kinyarwanda model has an invalid sample rate")
 
+	timings = []
 	with wave.open(args.output, "wb") as output:
 		output.setnchannels(1)
 		output.setsampwidth(2)
@@ -86,7 +130,9 @@ def main():
 			audio = change_speed(audio, args.speed)
 			pcm = np.clip(audio * 32767.0, -32768, 32767).astype("<i2")
 			output.writeframes(pcm.tobytes())
+			timings.append((chunk, pcm.size / 24000))
 			print(f"PROGRESS {completed} {len(chunks)}", flush=True)
+	write_captions(args.output + ".captions.srt", timings)
 
 
 if __name__ == "__main__":
