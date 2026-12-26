@@ -3528,7 +3528,7 @@ namespace
 		input.close();
 		std::fstream audio(path, std::ios::binary | std::ios::in | std::ios::out);
 		if (!audio) return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
-		// 240 samples per channel is 10 ms at 24 kHz.
+		// 120 samples per channel is 5 ms at 24 kHz.
 		PeakLimiter limiter(gain, static_cast<size_t>(channels) * 120);
 		const size_t blockBytes = static_cast<size_t>(channels) * 120 * sizeof(short);
 		{
