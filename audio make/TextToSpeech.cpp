@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include "BatchPlanner.h"
 #include "CaptionTimings.h"
+#include "Loudness.h"
 #include <thread>
 
 #pragma comment(lib, "comctl32.lib")
@@ -3519,17 +3520,29 @@ namespace
 		}
 		if (activeSamples == 0 || peak == 0) return S_OK;
 		const double rms = std::sqrt(squareSum / static_cast<double>(activeSamples)) / 32768.0;
-		const double peakLevel = static_cast<double>(peak) / 32768.0;
-		const double targetRms = 0.15848931924611134;
-		const double peakCeiling = 0.8413951416451951;
-		const double maxGain = 3.9810717055349722;
-		double gain = (std::min)(maxGain, targetRms / rms);
-		gain = (std::min)(gain, peakCeiling / peakLevel);
+		const double targetRms = 0.25118864315095801;   // -12 dBFS
+		const double maxGain = 7.9432823472428150;   // +18 dB
+		const double gain = (std::min)(maxGain, targetRms / rms);
 		if (gain <= 1.01) return S_OK;
 
 		input.close();
 		std::fstream audio(path, std::ios::binary | std::ios::in | std::ios::out);
 		if (!audio) return HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED);
+		// 240 samples per channel is 10 ms at 24 kHz.
+		PeakLimiter limiter(gain, static_cast<size_t>(channels) * 120);
+		const size_t blockBytes = static_cast<size_t>(channels) * 120 * sizeof(short);
+		{
+			std::vector<short> block(blockBytes / sizeof(short));
+			audio.seekg(dataOffset, std::ios::beg);
+			for (DWORD left = dataLength; left > 0;)
+			{
+				const DWORD amount = (std::min)(left, static_cast<DWORD>(blockBytes));
+				if (!audio.read(reinterpret_cast<char*>(block.data()), amount)) return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+				limiter.AddPeak(block.data(), amount / sizeof(short));
+				left -= amount;
+			}
+		}
+		limiter.Prepare();
 		remaining = dataLength;
 		DWORD processed = 0;
 		while (remaining > 0)
@@ -3542,8 +3555,7 @@ namespace
 			{
 				short sample = 0;
 				memcpy(&sample, buffer.data() + i, sizeof(sample));
-				const double scaled = static_cast<double>(sample) * gain;
-				const short output = static_cast<short>((std::max)(-32768.0, (std::min)(32767.0, std::round(scaled))));
+				const short output = limiter.Process(sample, (processed + i) / sizeof(short));
 				memcpy(buffer.data() + i, &output, sizeof(output));
 			}
 			audio.seekp(dataOffset + processed, std::ios::beg);
@@ -5882,7 +5894,7 @@ namespace
 		if (!audioTracks.empty())
 		{
 			if (normalizeAudio)
-				filterGraph << L";[0:a]loudnorm=I=-16:LRA=11:TP=-1.5,asplit=2[voice][sidechainvoice]";
+				filterGraph << L";[0:a]loudnorm=I=-13:LRA=11:TP=-1,aresample=48000,asplit=2[voice][sidechainvoice]";
 			else filterGraph << L";[0:a]anull[voice]";
 			for (size_t i = 0; i < audioTracks.size(); ++i)
 			{
@@ -5902,12 +5914,12 @@ namespace
 			}
 			filterGraph << L";";
 			for (size_t i = 0; i < audioTracks.size(); ++i) filterGraph << L"[music" << i << L"]";
-			filterGraph << L"amix=inputs=" << audioTracks.size() << L":duration=longest:dropout_transition=0[musicmix];";
+			filterGraph << L"amix=inputs=" << audioTracks.size() << L":duration=longest:dropout_transition=0:normalize=0[musicmix];";
 			if (normalizeAudio)
-				filterGraph << L"[musicmix][sidechainvoice]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0[audio]";
-			else filterGraph << L"[voice][musicmix]amix=inputs=2:duration=first:dropout_transition=0[audio]";
+				filterGraph << L"[musicmix][sidechainvoice]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[ducked];[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.89:level=false[audio]";
+			else filterGraph << L"[voice][musicmix]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.89:level=false[audio]";
 		}
-		else filterGraph << L";[0:a]" << (normalizeAudio ? L"loudnorm=I=-16:LRA=11:TP=-1.5" : L"anull") << L"[audio]";
+		else filterGraph << L";[0:a]" << (normalizeAudio ? L"loudnorm=I=-13:LRA=11:TP=-1,aresample=48000" : L"anull") << L"[audio]";
 		const std::wstring filterScriptPath = outputPath + L".filtergraph.txt";
 		const std::string filterGraphUtf8 = ToUtf8(filterGraph.str());
 		std::ofstream filterScript(filterScriptPath, std::ios::binary | std::ios::trunc);
