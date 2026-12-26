@@ -1729,6 +1729,7 @@ namespace
 
 	// Forward declaration for initialization (implemented later after task structures)
 	void InitializeParallelEncodingWorkersImpl();
+	void JoinParallelEncodingWorkers();
 
 	// Phase 2A: Parallel Processing Queue Management
 
@@ -1739,41 +1740,41 @@ namespace
 
 		std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
 		g_encodingQueue.pendingTasks.push_back(task);
-		g_encodingQueue.taskAvailable.notify_one();
+		g_encodingQueue.taskAvailable.notify_all();
 	}
 
-	// Get the next task from queue based on priority
-	bool GetNextEncodingTask(EncodingTask& outTask)
+	// Wait for the highest priority task of one type. Returns false on shutdown.
+	bool GetNextEncodingTask(TaskType type, EncodingTask& outTask)
 	{
-		std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
-
-		if (g_encodingQueue.pendingTasks.empty())
+		std::unique_lock<std::mutex> lock(g_encodingQueue.queueLock);
+		auto& pending = g_encodingQueue.pendingTasks;
+		while (true)
 		{
-			return false;
-		}
-
-		// Find highest priority task
-		int maxPriority = -1;
-		size_t maxIdx = 0;
-
-		for (size_t i = 0; i < g_encodingQueue.pendingTasks.size(); ++i)
-		{
-			if (g_encodingQueue.pendingTasks[i].priority > maxPriority)
+			size_t best = pending.size();
+			for (size_t i = 0; i < pending.size(); ++i)
 			{
-				maxPriority = g_encodingQueue.pendingTasks[i].priority;
-				maxIdx = i;
+				if (pending[i].type == type && (best == pending.size() || pending[i].priority > pending[best].priority))
+				{
+					best = i;
+				}
 			}
+			if (best != pending.size())
+			{
+				outTask = pending[best];
+				pending.erase(pending.begin() + best);
+				g_encodingQueue.activeTasks.push_back(outTask);
+				return true;
+			}
+			if (g_encodingQueue.shutdownRequested)
+			{
+				return false;
+			}
+			g_encodingQueue.taskAvailable.wait(lock);
 		}
-
-		outTask = g_encodingQueue.pendingTasks[maxIdx];
-		g_encodingQueue.pendingTasks.erase(g_encodingQueue.pendingTasks.begin() + maxIdx);
-		g_encodingQueue.activeTasks.push_back(outTask);
-
-		return true;
 	}
 
-	// Mark task as completed
-	void CompleteEncodingTask(const std::wstring& taskId, HRESULT result)
+	// Remove a finished task from the active list
+	void CompleteEncodingTask(const std::wstring& taskId)
 	{
 		std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
 
@@ -1781,8 +1782,7 @@ namespace
 		{
 			if (it->taskId == taskId)
 			{
-				it->completed = true;
-				it->result = result;
+				g_encodingQueue.activeTasks.erase(it);
 				break;
 			}
 		}
@@ -1793,38 +1793,6 @@ namespace
 	{
 		std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
 		return static_cast<int>(g_encodingQueue.pendingTasks.size());
-	}
-
-	// Wait for specific task to complete
-	HRESULT WaitForTaskCompletion(const std::wstring& taskId, DWORD timeoutMs = INFINITE)
-	{
-		ULONGLONG startTime = GetTickCount64();
-
-		while (true)
-		{
-			{
-				std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
-
-				for (const auto& task : g_encodingQueue.activeTasks)
-				{
-					if (task.taskId == taskId && task.completed)
-					{
-						return task.result;
-					}
-				}
-			}
-
-			if (timeoutMs != INFINITE)
-			{
-				ULONGLONG elapsed = GetTickCount64() - startTime;
-				if (elapsed > timeoutMs)
-				{
-					return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
-				}
-			}
-
-			Sleep(100);  // Check every 100ms
-		}
 	}
 
 	// Wait for all pending tasks to complete
@@ -1947,11 +1915,13 @@ namespace
 				// Shutdown parallel encoding workers gracefully
 				void ShutdownParallelEncodingWorkers()
 				{
-					g_encodingQueue.shutdownRequested = true;
+					{
+						std::lock_guard<std::mutex> lock(g_encodingQueue.queueLock);
+						g_encodingQueue.shutdownRequested = true;
+					}
+					g_encodingQueue.taskAvailable.notify_all();
 					g_parallelProcessingEnabled = false;
-
-					// Wait for all tasks to complete (up to 30 seconds)
-					WaitForAllTasksCompletion(30000);
+					JoinParallelEncodingWorkers();
 				}
 
 				// UI Helper: Create render profile selection control
@@ -7024,263 +6994,26 @@ namespace
 		HRESULT result = E_FAIL;
 	};
 
-	// Execute actual video encoding work (called by GPU worker thread)
-	HRESULT ExecuteVideoEncoding(VideoGenerationTask* task)
+	DWORD WINAPI GenerateAudioWorker(void* parameter);
+
+	// Queue worker: one thread per task type. GenerateVideoWorker and GenerateAudioWorker
+	// do the work, post the completion message and take ownership of the task.
+	DWORD WINAPI EncodingQueueWorker(void* parameter)
 	{
-		if (!task)
+		const TaskType type = static_cast<TaskType>(reinterpret_cast<INT_PTR>(parameter));
+		EncodingTask task;
+		while (GetNextEncodingTask(type, task))
 		{
-			return E_INVALIDARG;
-		}
-
-		task->result = S_OK;
-		try
-		{
-			if (task->generateNarration)
+			if (type == TaskType::Video)
 			{
-				if (task->podcastMode)
-				{
-					task->result = RunPodcastSpeech(task->owner, task->speechText, task->wavPath,
-						task->piperExecutable, task->voiceModelPath, task->speechRate,
-						task->hostEngine, task->guestEngine, task->hostVoiceSelection, task->guestVoiceSelection,
-						task->speechFailedStep, task->speechErrorDetail);
-				}
-				else if (task->useKinyarwanda)
-				{
-					task->result = RunKinyarwanda(task->owner, task->speechText, task->wavPath,
-						task->speechRate, task->speechFailedStep, task->speechErrorDetail);
-				}
-				else if (task->useKokoro)
-				{
-					task->result = RunKokoro(task->owner, task->speechText, task->wavPath, task->kokoroVoice,
-						task->speechRate, task->speechFailedStep, task->speechErrorDetail, false,
-						task->useOpenVino, task->openVinoModel, false, L"af_sarah", L"am_michael", task->kokoroLanguageCode);
-				}
-				else
-				{
-					task->result = RunPiper(task->owner, task->piperExecutable, task->voiceModelPath, task->speechText,
-						task->wavPath, task->speechRate, task->speechFailedStep, task->speechErrorDetail);
-				}
-
-				if (SUCCEEDED(task->result))
-				{
-					task->speechFailedStep = L"Making the generated narration comfortably loud without clipping";
-					task->result = NormalizeSpeechWav(task->wavPath);
-				}
-				if (SUCCEEDED(task->result) && !FileMeetsMinimumSize(task->wavPath, 44))
-				{
-					task->speechFailedStep = L"Checking the generated narration WAV";
-					task->result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-				}
-				if (FAILED(task->result))
-				{
-					task->errorMessage = L"Speech generation failed while " + task->speechFailedStep + L".";
-					if (!task->speechErrorDetail.empty()) task->errorMessage += L"\n\n" + task->speechErrorDetail;
-				}
-			}
-			if (SUCCEEDED(task->result) && task->shortsHighlight)
-			{
-				double narrationDuration = 0.0;
-				if (!ReadWaveDuration(task->wavPath, narrationDuration))
-				{
-					task->result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-					task->errorMessage = L"Could not determine whether the selected narration fits within the 3-minute YouTube Shorts limit.";
-				}
-				else if (narrationDuration > 180.0)
-				{
-					task->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-					task->errorMessage = L"This selection produces more than 3 minutes of speech. Select a shorter passage for a YouTube Short.";
-				}
-			}
-			if (SUCCEEDED(task->result))
-			{
-				task->result = CreateYouTubeVideo(task->owner, task->ffmpegExecutable, task->wavPath, task->narration,
-					task->scenes, task->sceneTimingWeights, task->backgroundAudioPath, task->additionalAudioTracks,
-					task->titleText, task->customCaptionPath, task->transition, task->transitionsEnabled,
-					task->captionFontSize, task->captionMarginV, task->captionColor, task->outputPath, task->videoFormat,
-					task->musicVolume, task->normalizeAudio, task->fadeMusic, task->preferHardwareEncoder,
-					task->preview ? task->previewDurationSeconds : 0.0, task->forceCaptionAlignment, task->errorMessage,
-					task->usedHardwareEncoder, task->usedCpuFallback, task->whisperWasSkipped,
-					task->whisperElapsedMilliseconds, task->renderElapsedMilliseconds);
-			}
-			if (SUCCEEDED(task->result) && !task->preview)
-			{
-				CreateYouTubePackage(task->owner, task->ffmpegExecutable, task->outputPath, task->wavPath,
-					task->narration, task->videoFormat, task->packageWarning, task->packageElapsedMilliseconds);
-			}
-		}
-		catch (const std::exception& error)
-		{
-			const int length = MultiByteToWideChar(CP_UTF8, 0, error.what(), -1, nullptr, 0);
-			if (length > 1)
-			{
-				task->errorMessage.resize(static_cast<size_t>(length));
-				MultiByteToWideChar(CP_UTF8, 0, error.what(), -1, task->errorMessage.data(), length);
-				task->errorMessage.pop_back();
-			}
-			task->result = E_FAIL;
-		}
-		if ((task->generateNarration || task->cleanupWavAfterExport) && SUCCEEDED(task->result) && !task->wavPath.empty())
-			DeleteFileW(task->wavPath.c_str());
-
-		return task->result;
-	}
-
-	// Execute actual audio generation work (called by CPU worker thread)
-	HRESULT ExecuteAudioGeneration(AudioGenerationTask* task)
-	{
-		if (!task)
-		{
-			return E_INVALIDARG;
-		}
-
-		try
-		{
-			if (task->podcastMode)
-			{
-				task->result = RunPodcastSpeech(task->owner, task->text, task->outputPath,
-					task->executable, task->modelPath, task->rate, task->hostEngine, task->guestEngine,
-					task->hostVoiceSelection, task->guestVoiceSelection, task->failedStep, task->errorDetail);
-			}
-			else if (task->useKinyarwanda)
-			{
-				task->result = RunKinyarwanda(task->owner, task->text, task->outputPath,
-					task->rate, task->failedStep, task->errorDetail);
-			}
-			else if (task->useKokoro)
-			{
-				task->result = RunKokoro(task->owner, task->text, task->outputPath, task->kokoroVoice,
-					task->rate, task->failedStep, task->errorDetail, false, task->useOpenVino, task->openVinoModel,
-					false, L"af_sarah", L"am_michael", task->kokoroLanguageCode);
+				GenerateVideoWorker(task.taskPointer);
 			}
 			else
 			{
-				task->result = RunPiper(task->owner, task->executable, task->modelPath, task->text,
-					task->outputPath, task->rate, task->failedStep, task->errorDetail);
+				GenerateAudioWorker(task.taskPointer);
 			}
+			CompleteEncodingTask(task.taskId);
 		}
-		catch (const std::exception& error)
-		{
-			task->failedStep = task->podcastMode ? L"Running mixed-engine podcast synthesis" :
-				(task->useKinyarwanda ? L"Running the Kinyarwanda MMS engine" :
-					(task->useKokoro ? L"Running the Kokoro engine" : L"Running the local Piper engine"));
-			const char* detail = error.what();
-			const int length = MultiByteToWideChar(CP_UTF8, 0, detail, -1, nullptr, 0);
-			if (length > 1)
-			{
-				task->errorDetail.resize(static_cast<size_t>(length));
-				MultiByteToWideChar(CP_UTF8, 0, detail, -1, task->errorDetail.data(), length);
-				task->errorDetail.pop_back();
-			}
-			task->result = E_FAIL;
-		}
-		if (SUCCEEDED(task->result))
-		{
-			task->failedStep = L"Making the generated speech comfortably loud without clipping";
-			task->result = NormalizeSpeechWav(task->outputPath);
-		}
-
-		return task->result;
-	}
-
-	// GPU encoding worker thread (runs video encoding tasks)
-	DWORD WINAPI GpuEncodingWorker(void* parameter)
-	{
-		SetEncodingProcessPriority();  // Set high priority for GPU work
-		SetEncodingThreadPriority(THREAD_PRIORITY_ABOVE_NORMAL);  // GPU thread runs at high priority
-
-		// GPU worker typically uses cores 0-1 (reserved for GPU thread)
-		DWORD_PTR gpuAffinityMask = GetCpuAffinityMask(0, 2);  // Assign first set of cores
-		if (gpuAffinityMask > 0)
-		{
-			SetThreadCpuAffinity(gpuAffinityMask);
-		}
-
-		while (!g_encodingQueue.shutdownRequested && g_parallelProcessingEnabled)
-		{
-			try
-			{
-				EncodingTask task;
-
-				if (GetNextEncodingTask(task) && task.type == TaskType::Video)
-				{
-					// Execute video encoding with actual logic
-					ULONGLONG startTime = GetTickCount64();
-					VideoGenerationTask* videoTask = static_cast<VideoGenerationTask*>(task.taskPointer);
-					if (videoTask)
-					{
-						HRESULT result = ExecuteVideoEncoding(videoTask);
-						ULONGLONG elapsedMs = GetTickCount64() - startTime;
-						UpdatePerformanceMetrics(TaskType::Video, result, elapsedMs);
-						CompleteEncodingTask(task.taskId, result);
-					}
-				}
-				else
-				{
-					Sleep(50);  // Brief pause if no GPU tasks
-				}
-			}
-			catch (const std::exception& e)
-			{
-				// Log exception but continue processing
-				(void)e;  // Suppress unused parameter warning
-			}
-			catch (...)
-			{
-				// Catch all other exceptions to prevent thread crash
-			}
-		}
-
-		return 0;
-	}
-
-	// CPU encoding worker thread (runs audio generation tasks)
-	DWORD WINAPI CpuEncodingWorker(void* parameter)
-	{
-		SetEncodingProcessPriority();  // Set high priority for CPU work
-		SetEncodingThreadPriority(THREAD_PRIORITY_ABOVE_NORMAL);  // CPU thread runs at high priority
-
-		// CPU worker uses remaining cores (after GPU cores are reserved)
-		DWORD_PTR cpuAffinityMask = GetCpuAffinityMask(1, 2);  // Assign second set of cores
-		if (cpuAffinityMask > 0)
-		{
-			SetThreadCpuAffinity(cpuAffinityMask);
-		}
-
-		while (!g_encodingQueue.shutdownRequested && g_parallelProcessingEnabled)
-		{
-			try
-			{
-				EncodingTask task;
-
-				if (GetNextEncodingTask(task) && task.type == TaskType::Audio)
-				{
-					// Execute audio generation with actual logic
-					ULONGLONG startTime = GetTickCount64();
-					AudioGenerationTask* audioTask = static_cast<AudioGenerationTask*>(task.taskPointer);
-					if (audioTask)
-					{
-						HRESULT result = ExecuteAudioGeneration(audioTask);
-						ULONGLONG elapsedMs = GetTickCount64() - startTime;
-						UpdatePerformanceMetrics(TaskType::Audio, result, elapsedMs);
-						CompleteEncodingTask(task.taskId, result);
-					}
-				}
-				else
-				{
-					Sleep(50);  // Brief pause if no CPU tasks
-				}
-			}
-			catch (const std::exception& e)
-			{
-				// Log exception but continue processing
-				(void)e;  // Suppress unused parameter warning
-			}
-			catch (...)
-			{
-				// Catch all other exceptions to prevent thread crash
-			}
-		}
-
 		return 0;
 	}
 
@@ -8102,22 +7835,35 @@ namespace
 	}
 
 	// Actual implementation of parallel encoding worker initialization (called from the placeholder)
+	HANDLE g_encodingWorkers[2]{};
+
+	void JoinParallelEncodingWorkers()
+	{
+		for (HANDLE& worker : g_encodingWorkers)
+		{
+			if (worker)
+			{
+				WaitForSingleObject(worker, INFINITE);
+				CloseHandle(worker);
+				worker = nullptr;
+			}
+		}
+	}
+
 	void InitializeParallelEncodingWorkersImpl()
 	{
 		if (!g_parallelProcessingEnabled) return;
 
-		// Create GPU worker thread
-		HANDLE gpuWorkerHandle = CreateThread(nullptr, 0, GpuEncodingWorker, nullptr, 0, nullptr);
-		if (gpuWorkerHandle)
+		const TaskType types[2] = { TaskType::Video, TaskType::Audio };
+		for (int i = 0; i < 2; ++i)
 		{
-			CloseHandle(gpuWorkerHandle);
+			g_encodingWorkers[i] = CreateThread(nullptr, 0, EncodingQueueWorker,
+				reinterpret_cast<void*>(static_cast<INT_PTR>(types[i])), 0, nullptr);
 		}
-
-		// Create CPU worker thread
-		HANDLE cpuWorkerHandle = CreateThread(nullptr, 0, CpuEncodingWorker, nullptr, 0, nullptr);
-		if (cpuWorkerHandle)
+		if (!g_encodingWorkers[0] || !g_encodingWorkers[1])
 		{
-			CloseHandle(cpuWorkerHandle);
+			// Fall back to one direct thread per job
+			ShutdownParallelEncodingWorkers();
 		}
 	}
 
@@ -8216,6 +7962,7 @@ namespace
 		{
 			return FALSE;
 		}
+		InitializeParallelEncodingWorkers();
 
 		g_uiFont = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
@@ -8822,6 +8569,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 		}
 		return DefWindowProcW(window, message, wParam, lParam);
 	case WM_DESTROY:
+		ShutdownParallelEncodingWorkers();
 		KillTimer(window, AudioProgressTimerId);
 		KillTimer(window, AutosaveTimerId);
 		PlaySoundW(nullptr, nullptr, 0);
