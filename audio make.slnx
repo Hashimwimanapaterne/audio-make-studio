@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="audio make/audio make.vcxproj" Id="227229bd-0075-4938-890d-39921e9d6416" />
+</Solution>
