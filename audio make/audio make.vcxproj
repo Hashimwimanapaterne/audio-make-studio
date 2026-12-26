@@ -143,6 +143,7 @@
     <ClInclude Include="BatchPlanner.h" />
     <ClInclude Include="CaptionTimings.h" />
     <ClInclude Include="Loudness.h" />
+    <ClInclude Include="UiTheme.h" />
     <ClInclude Include="framework.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="targetver.h" />

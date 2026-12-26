@@ -26,6 +26,7 @@
 #include "BatchPlanner.h"
 #include "CaptionTimings.h"
 #include "Loudness.h"
+#include "UiTheme.h"
 #include <thread>
 
 #pragma comment(lib, "comctl32.lib")
@@ -362,6 +363,7 @@ namespace
 	HWND g_rateValue = nullptr;
 	HFONT g_uiFont = nullptr;
 	HFONT g_titleFont = nullptr;
+	HFONT g_headingFont = nullptr;
 	std::wstring g_lastAudioPath;
 	std::wstring g_lastVideoPath;
 	std::vector<double> g_sceneTimingWeights;
@@ -748,20 +750,25 @@ namespace
 		const bool openVinoFp16Ready = KokoroRuntimeReady(true, 2);
 		const bool kinyarwandaReady = KinyarwandaRuntimeReady();
 		const bool ffmpegReady = !g_ffmpegExecutable.empty() && GetFileAttributesW(g_ffmpegExecutable.c_str()) != INVALID_FILE_ATTRIBUTES;
-		const wchar_t* piperVoiceState = g_voiceDownloadRunning ? L"Downloading..." : (piperVoiceReady ? L"Ready" : L"Not set up");
-		const wchar_t* kokoroState = g_kokoroSetupRunning ? L"Installing..." : L"Not set up";
-		const wchar_t* ffmpegState = g_ffmpegSetupRunning ? L"Installing..." : (ffmpegReady ? L"Ready" : L"Not set up");
-		const wchar_t* whisperState = g_whisperSetupRunning ? L"Installing..." : (WhisperRuntimeReady() ? L"Ready" : L"Optional / not set up");
 		const bool singingReady = !g_singingEngineExecutable.empty() && GetFileAttributesW(g_singingEngineExecutable.c_str()) != INVALID_FILE_ATTRIBUTES;
 		wchar_t summary[768]{};
-		const wchar_t* kinyarwandaState = g_kinyarwandaSetupRunning ? L"Installing..." : (kinyarwandaReady ? L"Ready" : L"Not set up");
-		swprintf_s(summary,
-			L"AUDIO SETUP  Piper %s / voice %s  |  Kokoro DirectML %s  |  OpenVINO INT8 %s / FP16 %s  |  Kinyarwanda MMS %s\nVIDEO SETUP  FFmpeg %s  |  Whisper captions %s\nSINGING SETUP  ACE Music %s",
-			piperRuntimeReady ? L"Ready" : L"Not set up", piperVoiceState,
-			g_kokoroSetupRunning ? kokoroState : (directMlReady ? L"Ready" : L"Not set up"),
-			g_kokoroSetupRunning ? kokoroState : (openVinoInt8Ready ? L"Ready" : L"Not set up"),
-			g_kokoroSetupRunning ? kokoroState : (openVinoFp16Ready ? L"Ready" : L"Not set up"),
-			kinyarwandaState, ffmpegState, whisperState, singingReady ? L"Ready" : L"Not set up");
+		const bool kokoroReady = directMlReady || openVinoInt8Ready || openVinoFp16Ready;
+		std::wstring ready, missing;
+		auto add = [&](const wchar_t* name, bool isReady)
+		{
+			std::wstring& list = isReady ? ready : missing;
+			list += (list.empty() ? L"" : L",  ") + std::wstring(name);
+		};
+		add(L"Piper", piperRuntimeReady && piperVoiceReady);
+		add(L"Kokoro", kokoroReady);
+		add(L"Kinyarwanda", kinyarwandaReady);
+		add(L"FFmpeg (video)", ffmpegReady);
+		add(L"Whisper (captions)", WhisperRuntimeReady());
+		add(L"ACE Music (singing)", singingReady);
+		const bool installing = g_voiceDownloadRunning || g_kokoroSetupRunning || g_kinyarwandaSetupRunning ||
+			g_ffmpegSetupRunning || g_whisperSetupRunning;
+		swprintf_s(summary, L"Ready:  %s%s\nNot set up:  %s", ready.empty() ? L"nothing yet" : ready.c_str(),
+			installing ? L"    (installing...)" : L"", missing.empty() ? L"nothing" : missing.c_str());
 		SetWindowTextW(g_toolsStatusLabel, summary);
 	}
 
@@ -8131,63 +8138,97 @@ namespace
 		GetClientRect(window, &client);
 		const int width = client.right - client.left;
 		const int height = client.bottom - client.top;
-		const int margin = 28;
+		const int margin = 20;
+		const int pad = 16;
+		const int gap = 10;
 		const int contentWidth = width - margin * 2;
-		const int speechX = margin + 465;
-		const int speechWidth = contentWidth - 465;
-		const int editorTop = g_podcastMode ? 360 : 298;
+		const int inner = margin + pad;
+		const int innerWidth = contentWidth - pad * 2;
+		auto place = [&](int id, int x, int y, int w, int h) { MoveWindow(GetDlgItem(window, id), x, y, w, h, TRUE); };
+		auto& cards = theme::Cards();
+		cards.clear();
+		auto card = [&](int x, int y, int w, int h) { cards.push_back({ x, y, x + w, y + h }); };
 
-		HWND title = GetDlgItem(window, 1100);
-		HWND subtitle = GetDlgItem(window, 1101);
-		HWND editorLabel = GetDlgItem(window, 1102);
-		HWND videoSection = GetDlgItem(window, 1107);
-		HWND speechSection = GetDlgItem(window, 1108);
-		HWND speedLabel = GetDlgItem(window, 1103);
-		HWND speedSlow = GetDlgItem(window, 1104);
-		HWND speedFast = GetDlgItem(window, 1105);
-		MoveWindow(title, margin, 18, contentWidth, 36, TRUE);
-		MoveWindow(subtitle, margin, 58, contentWidth, 24, TRUE);
-		MoveWindow(videoSection, margin, 88, 440, 110, TRUE);
-		MoveWindow(speechSection, speechX, 88, speechWidth, 110, TRUE);
-		MoveWindow(g_ffmpegButton, margin + 10, 119, 116, 28, TRUE);
-		MoveWindow(g_imagesButton, margin + 134, 119, 170, 28, TRUE);
-		MoveWindow(g_backgroundAudioButton, margin + 310, 119, 120, 28, TRUE);
-		MoveWindow(g_whisperSetupButton, margin + 10, 151, 130, 28, TRUE);
-		MoveWindow(g_speechEngineCombo, speechX + 10, 119, speechWidth - 20, 150, TRUE);
-		MoveWindow(g_piperButton, speechX + 10, 151, 130, 28, TRUE);
-		MoveWindow(g_modelCombo, speechX + 150, 151, speechWidth - 160, 150, TRUE);
-		MoveWindow(g_voiceLabel, speechX + 10, 181, speechWidth - 160, 18, TRUE);
-		MoveWindow(g_kokoroSetupButton, speechX + speechWidth - 145, 177, 135, 23, TRUE);
-		MoveWindow(g_toolsSection, margin, 199, contentWidth, 68, TRUE);
-		MoveWindow(g_toolsStatusLabel, margin + 12, 207, contentWidth - 24, 56, TRUE);
-		MoveWindow(editorLabel, margin, 271, contentWidth - 210, 22, TRUE);
-		MoveWindow(g_podcastModeCheck, width - margin - 205, 267, 205, 26, TRUE);
-		MoveWindow(g_podcastSection, margin, 293, contentWidth, 66, TRUE);
-		MoveWindow(g_hostEngineLabel, margin + 12, 308, 68, 24, TRUE);
-		MoveWindow(g_hostEngineCombo, margin + 82, 304, 170, 150, TRUE);
-		MoveWindow(g_hostVoiceLabel, margin + 265, 308, 48, 24, TRUE);
-		MoveWindow(g_hostVoiceCombo, margin + 313, 304, 150, 150, TRUE);
-		MoveWindow(g_guestEngineLabel, margin + 12, 338, 68, 24, TRUE);
-		MoveWindow(g_guestEngineCombo, margin + 82, 334, 170, 150, TRUE);
-		MoveWindow(g_guestVoiceLabel, margin + 265, 338, 48, 24, TRUE);
-		MoveWindow(g_guestVoiceCombo, margin + 313, 334, 150, 150, TRUE);
-		MoveWindow(g_editor, margin, editorTop, contentWidth, (std::max)(120, height - editorTop - 183), TRUE);
-		MoveWindow(g_characterCount, margin, height - 175, contentWidth, 20, TRUE);
-		MoveWindow(speedLabel, margin, height - 139, 140, 22, TRUE);
-		MoveWindow(speedSlow, margin, height - 105, 50, 22, TRUE);
-		MoveWindow(g_rateSlider, margin + 56, height - 111, contentWidth - 112, 34, TRUE);
-		MoveWindow(speedFast, width - margin - 50, height - 105, 50, 22, TRUE);
-		MoveWindow(g_rateValue, margin, height - 73, contentWidth, 20, TRUE);
-		const int leftControlsWidth = width - 2 * margin - 620;
-		const int statusWidth = (std::max)(110, (std::min)(250, leftControlsWidth - 100));
-		const int progressWidth = (std::max)(50, leftControlsWidth - statusWidth - 10);
-		MoveWindow(g_statusLabel, margin, height - 43, statusWidth, 24, TRUE);
-		MoveWindow(g_audioProgress, margin + statusWidth + 10, height - 39, progressWidth, 16, TRUE);
-		MoveWindow(g_previewVideoButton, width - margin - 506, height - 51, 104, 32, TRUE);
-		MoveWindow(g_clearButton, width - margin - 396, height - 51, 74, 32, TRUE);
-		MoveWindow(g_previewButton, width - margin - 314, height - 51, 84, 32, TRUE);
-		MoveWindow(g_generateButton, width - margin - 222, height - 51, 102, 32, TRUE);
-		MoveWindow(g_videoButton, width - margin - 112, height - 51, 106, 32, TRUE);
+		place(1100, margin, 8, contentWidth, 34);
+		place(1101, margin, 42, contentWidth, 22);
+
+		// Step 1: voice, step 2: video
+		const int top = 70;
+		const int topHeight = 138;
+		const int videoWidth = 340;
+		const int voiceWidth = contentWidth - videoWidth - gap;
+		const int videoX = margin + voiceWidth + gap;
+		card(margin, top, voiceWidth, topHeight);
+		card(videoX, top, videoWidth, topHeight);
+		place(1108, inner, top + 8, voiceWidth - pad * 2, 22);
+		MoveWindow(g_speechEngineCombo, inner, top + 34, voiceWidth - pad * 2, 200, TRUE);
+		MoveWindow(g_piperButton, inner, top + 68, 140, 30, TRUE);
+		MoveWindow(g_modelCombo, inner + 148, top + 70, voiceWidth - pad * 2 - 148, 200, TRUE);
+		MoveWindow(g_voiceLabel, inner, top + 101, voiceWidth - pad * 2 - 150, 34, TRUE);
+		MoveWindow(g_kokoroSetupButton, margin + voiceWidth - pad - 142, top + 102, 142, 30, TRUE);
+		const int half = (videoWidth - pad * 2 - 8) / 2;
+		place(1107, videoX + pad, top + 8, videoWidth - pad * 2, 22);
+		MoveWindow(g_ffmpegButton, videoX + pad, top + 36, half, 32, TRUE);
+		MoveWindow(g_imagesButton, videoX + pad + half + 8, top + 36, half, 32, TRUE);
+		MoveWindow(g_backgroundAudioButton, videoX + pad, top + 76, half, 32, TRUE);
+		MoveWindow(g_whisperSetupButton, videoX + pad + half + 8, top + 76, half, 32, TRUE);
+
+		// What is installed
+		const int toolsTop = top + topHeight + gap;
+		card(margin, toolsTop, contentWidth, 46);
+		MoveWindow(g_toolsStatusLabel, inner, toolsTop + 4, innerWidth, 38, TRUE);
+
+		// Step 3: script
+		const int scriptTop = toolsTop + 46 + gap;
+		const int footerHeight = 110;
+		const int footerTop = height - margin / 2 - footerHeight;
+		const int scriptHeight = footerTop - gap - scriptTop;
+		card(margin, scriptTop, contentWidth, scriptHeight);
+		place(1102, inner, scriptTop + 10, innerWidth - 220, 22);
+		MoveWindow(g_podcastModeCheck, margin + contentWidth - pad - 205, scriptTop + 8, 205, 26, TRUE);
+		int editorTop = scriptTop + 38;
+		if (g_podcastMode)
+		{
+			// The section heading is implied by the Host and Guest labels.
+			MoveWindow(g_podcastSection, 0, 0, 0, 0, TRUE);
+			MoveWindow(g_hostEngineLabel, inner, editorTop + 4, 108, 22, TRUE);
+			MoveWindow(g_hostEngineCombo, inner + 112, editorTop, 190, 200, TRUE);
+			MoveWindow(g_hostVoiceLabel, inner + 314, editorTop + 4, 44, 22, TRUE);
+			MoveWindow(g_hostVoiceCombo, inner + 362, editorTop, 160, 200, TRUE);
+			MoveWindow(g_guestEngineLabel, inner, editorTop + 36, 108, 22, TRUE);
+			MoveWindow(g_guestEngineCombo, inner + 112, editorTop + 32, 190, 200, TRUE);
+			MoveWindow(g_guestVoiceLabel, inner + 314, editorTop + 36, 44, 22, TRUE);
+			MoveWindow(g_guestVoiceCombo, inner + 362, editorTop + 32, 160, 200, TRUE);
+			editorTop += 68;
+		}
+		const int editorHeight = (std::max)(60, scriptTop + scriptHeight - 30 - editorTop);
+		card(inner - 4, editorTop - 2, innerWidth + 8, editorHeight + 4);
+		MoveWindow(g_editor, inner, editorTop, innerWidth, editorHeight, TRUE);
+		MoveWindow(g_characterCount, inner, scriptTop + scriptHeight - 24, innerWidth, 20, TRUE);
+
+		// Footer: status and progress, then speed and actions
+		card(margin, footerTop, contentWidth, footerHeight);
+		MoveWindow(g_statusLabel, inner, footerTop + 10, innerWidth, 22, TRUE);
+		MoveWindow(g_audioProgress, inner, footerTop + 36, innerWidth, 8, TRUE);
+		const int row = footerTop + 58;
+		place(1103, inner, row + 8, 52, 22);
+		place(1104, 0, 0, 0, 0);
+		place(1105, 0, 0, 0, 0);
+		MoveWindow(g_rateSlider, inner + 56, row + 3, 160, 32, TRUE);
+		MoveWindow(g_rateValue, inner + 222, row + 8, 96, 22, TRUE);
+		int right = margin + contentWidth - pad;
+		auto action = [&](HWND button, int w)
+		{
+			right -= w;
+			MoveWindow(button, right, row, w, 40, TRUE);
+			right -= 8;
+		};
+		action(g_generateButton, 140);
+		action(g_videoButton, 120);
+		action(g_previewVideoButton, 130);
+		action(g_previewButton, 92);
+		action(g_clearButton, 74);
+		InvalidateRect(window, nullptr, TRUE);
 	}
 
 	ATOM RegisterMainClass(HINSTANCE instance, const wchar_t* className)
@@ -8199,7 +8240,7 @@ namespace
 		windowClass.hInstance = instance;
 		windowClass.hIcon = LoadIcon(instance, MAKEINTRESOURCE(IDI_AUDIOMAKE));
 		windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
-		windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+		windowClass.hbrBackground = theme::BackgroundBrush();
 		windowClass.lpszMenuName = MAKEINTRESOURCEW(IDC_AUDIOMAKE);
 		windowClass.lpszClassName = className;
 		windowClass.hIconSm = LoadIcon(instance, MAKEINTRESOURCE(IDI_SMALL));
@@ -8211,10 +8252,10 @@ namespace
 		g_instance = instance;
 		LoadSettings();
 		InitializePerformanceSettings();  // Initialize performance settings with hardware detection
-		INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_BAR_CLASSES | ICC_PROGRESS_CLASS };
+		INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_BAR_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
 		InitCommonControlsEx(&controls);
 
-		HWND window = CreateWindowW(className, title, WS_OVERLAPPEDWINDOW,
+		HWND window = CreateWindowW(className, title, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
 			CW_USEDEFAULT, CW_USEDEFAULT, 1100, 850, nullptr, nullptr, instance, nullptr);
 		if (!window)
 		{
@@ -8226,16 +8267,16 @@ namespace
 			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 		HWND heading = CreateWindowW(L"STATIC", L"Audio Make", WS_CHILD | WS_VISIBLE,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1100), instance, nullptr);
-		HWND subtitle = CreateTextControl(window, L"Create narration, podcasts, sung songs, and publish-ready videos with local tools.", 0, 1101);
-		HWND editorLabel = CreateTextControl(window, L"3. Write your script, lyrics, or podcast dialogue", 0, 1102);
-		g_toolsSection = CreateWindowW(L"BUTTON", L"Installed tools and downloads", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+		HWND subtitle = CreateTextControl(window, L"Turn your script into speech, podcasts and ready-to-publish videos, all on your own computer.", 0, 1101);
+		HWND editorLabel = CreateTextControl(window, L"3.  Write your script", 0, 1102);
+		g_toolsSection = CreateWindowW(L"STATIC", L"", WS_CHILD,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1125), instance, nullptr);
 		g_toolsStatusLabel = CreateTextControl(window, L"AUDIO SETUP  Checking...\nVIDEO SETUP  Checking...", 0, 1122);
-		CreateWindowW(L"BUTTON", L"2. Add video scenes (optional)", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+		CreateWindowW(L"STATIC", L"2.  Video (optional)", WS_CHILD | WS_VISIBLE,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1107), instance, nullptr);
-		CreateWindowW(L"BUTTON", L"1. Choose speech engine and voice", WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+		CreateWindowW(L"STATIC", L"1.  Voice", WS_CHILD | WS_VISIBLE,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1108), instance, nullptr);
-		g_podcastSection = CreateWindowW(L"BUTTON", L"Podcast speakers: choose an engine and voice for each role", WS_CHILD | BS_GROUPBOX,
+		g_podcastSection = CreateWindowW(L"STATIC", L"", WS_CHILD,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(1126), instance, nullptr);
 		g_podcastModeCheck = CreateWindowW(L"BUTTON", L"Podcast dialogue mode", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(PodcastModeId), instance, nullptr);
@@ -8269,15 +8310,15 @@ namespace
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(KokoroSetupButtonId), instance, nullptr);
 		g_speechEngineCombo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(SpeechEngineComboId), instance, nullptr);
-		g_editor = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
+		g_editor = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
 			ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(MainEditId), instance, nullptr);
 		SendMessageW(g_editor, EM_SETLIMITTEXT, MaxScriptCharacters, 0);
 		g_characterCount = CreateTextControl(window, L"0 characters", 0, CharacterCountId);
-		HWND speedLabel = CreateTextControl(window, L"Speaking speed", 0, 1103);
+		HWND speedLabel = CreateTextControl(window, L"Speed", 0, 1103);
 		HWND speedSlow = CreateTextControl(window, L"Slower", 0, 1104);
 		g_rateSlider = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP |
-			TBS_AUTOTICKS | TBS_BOTH,
+			TBS_NOTICKS | TBS_BOTH,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(RateSliderId), instance, nullptr);
 		HWND speedFast = CreateTextControl(window, L"Faster", SS_RIGHT, 1105);
 		g_rateValue = CreateTextControl(window, L"Normal", 0, RateValueId);
@@ -8319,7 +8360,23 @@ namespace
 		SetControlFont(g_podcastSection);
 		SetControlFont(GetDlgItem(window, 1107));
 		SetControlFont(GetDlgItem(window, 1108));
-		g_titleFont = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+		// Every remaining label uses the same font.
+		for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+			SetControlFont(child);
+		g_headingFont = CreateFontW(-18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+		for (int id : { 1102, 1107, 1108 })
+			SendMessageW(GetDlgItem(window, id), WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+		SendMessageW(g_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+		theme::AddTooltip(window, g_generateButton, L"Create a WAV audio file from your script");
+		theme::AddTooltip(window, g_videoButton, L"Create an MP4 video with narration and captions");
+		theme::AddTooltip(window, g_previewVideoButton, L"Render a short sample of the video first");
+		theme::AddTooltip(window, g_previewButton, L"Play the last audio you generated");
+		theme::AddTooltip(window, g_imagesButton, L"Pick the pictures or clips shown in your video");
+		theme::AddTooltip(window, g_backgroundAudioButton, L"Add background music to your video");
+		theme::AddTooltip(window, g_ffmpegButton, L"FFmpeg is the free tool that builds videos");
+		theme::AddTooltip(window, g_whisperSetupButton, L"Needed only for captions with Piper voices");
+		g_titleFont = CreateFontW(-28, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 			OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 		SendMessageW(heading, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
 		SendMessageW(g_rateSlider, TBM_SETRANGE, TRUE, MAKELPARAM(-5, 5));
@@ -8427,6 +8484,28 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 	case WM_SIZE:
 		LayoutControls(window);
 		return 0;
+	case WM_PAINT:
+		theme::PaintWindow(window);
+		return 0;
+	case WM_CTLCOLORSTATIC:
+	{
+		const HWND control = reinterpret_cast<HWND>(lParam);
+		const int id = GetDlgCtrlID(control);
+		const bool muted = id == 1101 || id == 1106 || id == 1122 || id == CharacterCountId;
+		return reinterpret_cast<LRESULT>(theme::ControlColor(window, reinterpret_cast<HDC>(wParam), control, muted));
+	}
+	case WM_NOTIFY:
+	{
+		const auto* header = reinterpret_cast<const NMHDR*>(lParam);
+		wchar_t className[16]{};
+		GetClassNameW(header->hwndFrom, className, ARRAYSIZE(className));
+		if (header->code == NM_CUSTOMDRAW && _wcsicmp(className, L"Button") == 0 && header->hwndFrom != g_podcastModeCheck)
+		{
+			return theme::DrawButton(*reinterpret_cast<const NMCUSTOMDRAW*>(lParam),
+				header->hwndFrom == g_generateButton, g_uiFont);
+		}
+		break;
+	}
 	case WM_TIMER:
 		if (wParam == AudioProgressTimerId && g_audioGenerationRunning)
 		{
@@ -8835,6 +8914,10 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 		if (g_uiFont)
 		{
 			DeleteObject(g_uiFont);
+		}
+		if (g_headingFont)
+		{
+			DeleteObject(g_headingFont);
 		}
 		if (g_titleFont)
 		{
