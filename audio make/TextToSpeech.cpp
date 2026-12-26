@@ -5669,8 +5669,7 @@ namespace
 					command << L" -ss " << std::fixed << std::setprecision(3) << (std::max)(0.0, scene.trimStartSeconds)
 						<< L" -stream_loop -1 -t " << sceneDurations[i] << L" -i " << QuoteWindowsArgument(inputPath);
 				else
-					command << L" -loop 1 -framerate 30 -t " << std::fixed << std::setprecision(3) << sceneDurations[i]
-						<< L" -i " << QuoteWindowsArgument(inputPath);
+					command << L" -framerate 30 -i " << QuoteWindowsArgument(inputPath);
 			}
 			return command.str();
 		};
@@ -5692,7 +5691,12 @@ namespace
 			if (scenes[i].isVideo && scenes[i].trimEndSeconds > scenes[i].trimStartSeconds)
 				filterGraph << L",tpad=stop_mode=clone:stop_duration=" << (std::max)(0.0,
 					sceneDurations[i] - (scenes[i].trimEndSeconds - scenes[i].trimStartSeconds));
-			filterGraph << L",setsar=1,fps=30,format=yuv420p,settb=AVTB,trim=duration="
+			filterGraph << L",setsar=1,format=yuv420p";
+			// A still image is decoded and scaled once, then that finished frame is repeated.
+			if (!scenes[i].isVideo)
+				filterGraph << L",loop=loop=" << static_cast<long long>(std::ceil(sceneDurations[i] * 30.0))
+					<< L":size=1:start=0,setpts=N/(30*TB)";
+			filterGraph << L",fps=30,settb=AVTB,trim=duration="
 				<< std::setprecision(3) << sceneDurations[i] << L",setpts=PTS-STARTPTS[v" << i << L"];";
 		}
 		std::wstring lastVideoLabel = L"v0";
