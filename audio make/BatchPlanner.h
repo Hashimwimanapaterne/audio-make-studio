@@ -10,6 +10,16 @@
 #include <string>
 #include <vector>
 
+// How many parts to render at once. Each FFmpeg job gets about four processor
+// threads and 2 GB of free memory, and 1 GB is left for the rest of the system.
+inline size_t ParallelRenderJobs(unsigned processorThreads, unsigned long long freeBytes)
+{
+	constexpr unsigned long long GB = 1024ULL * 1024 * 1024;
+	const unsigned long long byMemory = freeBytes > GB ? (freeBytes - GB) / (2 * GB) : 0;
+	const unsigned long long byProcessor = processorThreads / 4;
+	return static_cast<size_t>((std::max)(1ULL, (std::min)({ byProcessor, byMemory, 6ULL })));
+}
+
 struct BatchScene
 {
 	std::wstring quotedPath;   // already quoted for the command line

@@ -24,6 +24,8 @@
 #include <mutex>
 #include <condition_variable>
 #include "BatchPlanner.h"
+#include <atomic>
+#include <thread>
 #include "CaptionTimings.h"
 #include "Loudness.h"
 #include "UiTheme.h"
@@ -6110,42 +6112,84 @@ namespace
 			const std::wstring captionGraph = fullGraph.substr(captionGraphStart + captionInputLabel.size(),
 				audioGraphStart - captionGraphStart - captionInputLabel.size());
 			const ULONGLONG startTime = GetTickCount64();
+			// Prepare every part first, then render several of them at the same time.
 			std::wstring partList;
+			std::vector<std::wstring> commands;
+			std::vector<std::wstring> partLogs;
 			for (size_t index = 0; index < batches.size(); ++index)
 			{
 				const RenderBatch& batch = batches[index];
+				const std::wstring stem = partsFolder + L"\\part" + std::to_wstring(index);
 				const std::wstring name = L"part" + std::to_wstring(index) + L".mp4";
-				const std::wstring partPath = partsFolder + L"\\" + name;
-				const std::wstring scriptPath = partsFolder + L"\\part" + std::to_wstring(index) + L".txt";
+				const std::wstring partPath = stem + L".mp4";
+				const std::wstring scriptPath = stem + L".txt";
 				std::wostringstream graph;
 				// Whole frame numbers put captions on exactly the same frames as a single pass.
 				graph << batch.graph << L";[batch]settb=1/30,setpts=N+" << batch.firstFrame << L"," << captionGraph << L";[video]setpts=PTS-STARTPTS[part]";
 				temporaryFiles.push_back(partPath);
+				temporaryFiles.push_back(stem + L".log");
+				partLogs.push_back(stem + L".log");
 				if (!writeText(scriptPath, graph.str()))
 				{
 					processError = L"Could not write a temporary filter file. Check free disk space.";
 					cleanUp();
 					return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
 				}
-				const std::wstring command = QuoteWindowsArgument(ffmpegExecutable) + L" -y" + batch.inputs +
+				commands.push_back(QuoteWindowsArgument(ffmpegExecutable) + L" -y" + batch.inputs +
 					L" -/filter_complex " + QuoteWindowsArgument(scriptPath) + L" -map \"[part]\" -an -r 30 -pix_fmt yuv420p " +
-					encoderOptions + L" -frames:v " + std::to_wstring(batch.frames) + L" " + QuoteWindowsArgument(partPath);
-				const double elapsed = static_cast<double>(GetTickCount64() - startTime) / 1000.0;
-				PostVideoProgress(owner, encoderName + L" part " + std::to_wstring(index + 1) + L"/" + std::to_wstring(batches.size()),
-					static_cast<unsigned int>(index * 100 / batches.size()),
-					index ? FormatRemainingTime(elapsed * (batches.size() - index) / index) : std::wstring(L"calculating"),
-					FormatRemainingTime(elapsed));
-				HRESULT result = RunFfmpegCommand(command, renderWorkingDirectory, logPath, processError);
-				// One retry covers a passing problem without losing the finished parts.
-				if (FAILED(result)) result = RunFfmpegCommand(command, renderWorkingDirectory, logPath, processError);
-				if (FAILED(result))
-				{
-					processError = L"Part " + std::to_wstring(index + 1) + L" of " + std::to_wstring(batches.size()) +
-						L" failed.\r\n" + processError;
-					cleanUp();
-					return result;
-				}
+					encoderOptions + L" -frames:v " + std::to_wstring(batch.frames) + L" " + QuoteWindowsArgument(partPath));
 				partList += L"file '" + name + L"'\n";
+			}
+
+			MEMORYSTATUSEX memory{ sizeof(memory) };
+			GlobalMemoryStatusEx(&memory);
+			const size_t jobs = (std::min)(batches.size(),
+				ParallelRenderJobs(std::thread::hardware_concurrency(), memory.ullAvailPhys));
+			std::atomic<size_t> nextPart{ 0 }, finishedParts{ 0 }, runningWorkers{ jobs };
+			std::atomic<bool> failed{ false };
+			std::mutex failureLock;
+			HRESULT failure = S_OK;
+			auto renderParts = [&]()
+			{
+				for (size_t index = nextPart++; index < commands.size() && !failed; index = nextPart++)
+				{
+					std::wstring error;
+					HRESULT result = RunFfmpegCommand(commands[index], renderWorkingDirectory, partLogs[index], error);
+					// One retry covers a passing problem without losing the finished parts.
+					if (FAILED(result)) result = RunFfmpegCommand(commands[index], renderWorkingDirectory, partLogs[index], error);
+					if (FAILED(result))
+					{
+						const std::lock_guard<std::mutex> lock(failureLock);
+						if (!failed.exchange(true))
+						{
+							failure = result;
+							processError = L"Part " + std::to_wstring(index + 1) + L" of " + std::to_wstring(commands.size()) +
+								L" failed.\r\n" + error;
+							CopyFileW(partLogs[index].c_str(), logPath.c_str(), FALSE);
+						}
+					}
+					else ++finishedParts;
+				}
+				--runningWorkers;
+			};
+			std::vector<std::thread> workers;
+			for (size_t i = 0; i < jobs; ++i) workers.emplace_back(renderParts);
+			while (runningWorkers > 0)
+			{
+				const size_t done = finishedParts;
+				const double elapsed = static_cast<double>(GetTickCount64() - startTime) / 1000.0;
+				PostVideoProgress(owner, encoderName + L" " + std::to_wstring(done) + L"/" + std::to_wstring(commands.size()) +
+					L" parts, " + std::to_wstring(jobs) + L" at once",
+					static_cast<unsigned int>(done * 100 / commands.size()),
+					done ? FormatRemainingTime(elapsed * (commands.size() - done) / done) : std::wstring(L"calculating"),
+					FormatRemainingTime(elapsed));
+				Sleep(500);
+			}
+			for (auto& worker : workers) worker.join();
+			if (failed)
+			{
+				cleanUp();
+				return failure;
 			}
 
 			PostVideoStatus(owner, L"Stage 2/3: Joining the parts and adding audio...");
