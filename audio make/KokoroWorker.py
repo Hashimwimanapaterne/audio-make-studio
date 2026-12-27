@@ -147,6 +147,85 @@ def run_openvino(args, text):
 	write_captions(args.output + ".captions.srt", timings)
 
 
+def remove_conv_transpose(source, target):
+	"""Writes a copy of the model that has no ConvTranspose nodes.
+
+	DirectML rejects Kokoro's ConvTranspose nodes on some GPUs (error 80070057). Each one is
+	replaced by the equivalent: zeros inserted between the input steps, then a plain Conv.
+	"""
+	import onnx
+	from onnx import helper, numpy_helper
+
+	model = onnx.load(source)
+	graph = model.graph
+	weights = {item.name: item for item in graph.initializer}
+	nodes = []
+	added = []
+
+	def constant(name, values):
+		added.append(numpy_helper.from_array(np.asarray(values, dtype=np.int64), name))
+		return name
+
+	for node in graph.node:
+		if node.op_type != "ConvTranspose":
+			nodes.append(node)
+			continue
+		attributes = {item.name: helper.get_attribute_value(item) for item in node.attribute}
+		kernel = list(attributes.get("kernel_shape", []))
+		if len(kernel) != 1 or attributes.get("dilations", [1]) != [1] or node.input[1] not in weights:
+			raise ValueError("Unsupported ConvTranspose node " + node.name)
+		kernel = kernel[0]
+		stride = attributes.get("strides", [1])[0]
+		group = attributes.get("group", 1)
+		begin, end = attributes.get("pads", [0, 0])
+		extra = attributes.get("output_padding", [0])[0]
+		prefix = node.name + "/plain"
+
+		# [inputs, outputs per group, kernel] becomes [outputs, inputs per group, kernel], reversed
+		weight = numpy_helper.to_array(weights[node.input[1]])
+		inputs, outputs = weight.shape[0], weight.shape[1]
+		flipped = weight.reshape(group, inputs // group, outputs, kernel).transpose(0, 2, 1, 3)
+		flipped = flipped.reshape(group * outputs, inputs // group, kernel)[:, :, ::-1]
+		added.append(numpy_helper.from_array(np.ascontiguousarray(flipped), prefix + "/weight"))
+
+		data = node.input[0]
+		if stride > 1:
+			nodes.append(helper.make_node("Unsqueeze", [data, constant(prefix + "/axis", [3])], [prefix + "/column"]))
+			nodes.append(helper.make_node("Sub", [prefix + "/column", prefix + "/column"], [prefix + "/zeros"]))
+			nodes.append(helper.make_node("Concat", [prefix + "/column"] + [prefix + "/zeros"] * (stride - 1),
+				[prefix + "/spread"], axis=3))
+			nodes.append(helper.make_node("Reshape", [prefix + "/spread", constant(prefix + "/shape", [0, 0, -1])],
+				[prefix + "/long"]))
+			nodes.append(helper.make_node("Slice", [prefix + "/long", constant(prefix + "/start", [0]),
+				constant(prefix + "/end", [1 - stride]), constant(prefix + "/slice_axis", [2])], [prefix + "/data"]))
+			data = prefix + "/data"
+		nodes.append(helper.make_node("Conv", [data, prefix + "/weight"] + list(node.input[2:]), list(node.output),
+			name=prefix, group=group, kernel_shape=[kernel], strides=[1], dilations=[1],
+			pads=[kernel - 1 - begin, kernel - 1 - end + extra]))
+
+	del graph.node[:]
+	graph.node.extend(nodes)
+	graph.initializer.extend(added)
+	used = {name for node in graph.node for name in node.input} | {item.name for item in graph.output}
+	kept = [item for item in graph.initializer if item.name in used]
+	del graph.initializer[:]
+	graph.initializer.extend(kept)
+	onnx.save(model, target + ".part")
+	os.replace(target + ".part", target)
+
+
+def gpu_model_path(model):
+	"""The rewritten model for DirectML, built once. Falls back to the original model."""
+	target = os.path.splitext(model)[0] + ".dml-v1.onnx"
+	try:
+		if not os.path.exists(target) or os.path.getmtime(target) < os.path.getmtime(model):
+			remove_conv_transpose(model, target)
+		return target
+	except Exception as error:
+		print(f"Could not prepare the GPU model: {error}", file=sys.stderr, flush=True)
+		return model
+
+
 def run_onnx(args, text):
 	import onnxruntime as ort
 	from kokoro_onnx import Kokoro
@@ -154,7 +233,7 @@ def run_onnx(args, text):
 	# The DirectML provider does not allow concurrent runs, so only the CPU works in parallel
 	jobs = parallel_jobs() if args.cpu else 1
 
-	def create_session(provider, provider_options=None):
+	def create_session(provider, model_path, provider_options=None):
 		options = ort.SessionOptions()
 		if jobs > 1:
 			# Share the physical cores between the chunks running at once
@@ -163,7 +242,7 @@ def run_onnx(args, text):
 		options.enable_mem_pattern = False
 		options.log_severity_level = 3
 		provider_spec = (provider, provider_options) if provider_options else provider
-		return ort.InferenceSession(args.model, sess_options=options, providers=[provider_spec])
+		return ort.InferenceSession(model_path, sess_options=options, providers=[provider_spec])
 
 	def synthesize_in_parallel(engine):
 		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
@@ -223,7 +302,7 @@ def run_onnx(args, text):
 		raise RuntimeError("ONNX Runtime CPU provider is unavailable. Available providers: " + ", ".join(providers))
 
 	if args.cpu:
-		session = create_session("CPUExecutionProvider")
+		session = create_session("CPUExecutionProvider", args.model)
 		engine = Kokoro.from_session(session, args.voices)
 		if jobs > 1:
 			synthesize_in_parallel(engine)
@@ -239,7 +318,7 @@ def run_onnx(args, text):
 		sys.exit(10)
 
 	try:
-		session = create_session(provider)
+		session = create_session(provider, gpu_model_path(args.model))
 		if provider not in session.get_providers():
 			raise RuntimeError(
 				f"{provider} did not claim the Kokoro model; active providers: "

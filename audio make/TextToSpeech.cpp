@@ -2910,6 +2910,7 @@ namespace
 						QuoteWindowsArgument(L"misaki[en]") + L" " + QuoteWindowsArgument(L"soundfile")
 					: L"-m pip install --disable-pip-version-check --no-warn-script-location " +
 						QuoteWindowsArgument(L"onnxruntime-directml==1.20.1") + L" " +
+						QuoteWindowsArgument(L"onnx==1.17.0") + L" " +
 						QuoteWindowsArgument(L"numpy>=2.0.2") + L" " +
 						QuoteWindowsArgument(L"espeakng-loader>=0.2.4") + L" " +
 						QuoteWindowsArgument(L"phonemizer>=3.4.0");
@@ -7446,6 +7447,19 @@ namespace
 		{
 			failedStep = L"Preparing the Kokoro worker";
 			return HRESULT_FROM_WIN32(GetLastError());
+		}
+		if (!useCpu && !useOpenVino &&
+			GetFileAttributesW((folder + L"\\python\\Lib\\site-packages\\onnx\\__init__.py").c_str()) == INVALID_FILE_ATTRIBUTES)
+		{
+			// The worker needs it to rewrite the model for DirectML. Installs from before this lack it.
+			// A failure here is not fatal: the GPU attempt then uses the original model.
+			const std::wstring logPath = folder + L"\\onnx-install.log";
+			std::wstring installDetail;
+			RunKokoroPython(owner, python, L"-m pip install --disable-pip-version-check --no-warn-script-location " +
+				QuoteWindowsArgument(L"onnx==1.17.0"), folder, logPath,
+				L"Adding a one-time GPU support library for Kokoro...", installDetail);
+			DeleteFileW(logPath.c_str());
+			if (TaskCancelled()) return CancelledResult;
 		}
 		const std::string utf8Text = ToUtf8(text);
 		if (utf8Text.empty())
