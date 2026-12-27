@@ -1,8 +1,9 @@
 import argparse
-import asyncio
 import os
 import re
 import sys
+import threading
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 
@@ -38,6 +39,129 @@ def split_text(text, max_chars=400):
 def parallel_jobs():
 	"""How many chunks to synthesize at once: one for every four processor threads."""
 	return max(1, min((os.cpu_count() or 1) // 4, 4))
+
+
+def free_memory_gb():
+	"""Physical memory not in use."""
+	if os.name == "nt":
+		import ctypes
+
+		class MemoryStatus(ctypes.Structure):
+			_fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(name, ctypes.c_ulonglong)
+				for name in ("total", "available", "total_page", "available_page", "total_virtual",
+					"available_virtual", "available_extended")]
+
+		status = MemoryStatus()
+		status.length = ctypes.sizeof(status)
+		if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+			return 0.0
+		return status.available / 2**30
+	return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30
+
+
+def cpu_helpers(free_gb):
+	"""How many chunks the processor may work on while the GPU works too.
+
+	Measured: the CPU copy of the model takes about 0.4 GB and each running chunk about 0.5 GB.
+	Some memory is left free, because swapping would be slower than using the GPU alone.
+	"""
+	limit = max(1, min((os.cpu_count() or 1) // 4, 3))
+	return max(0, min(limit, int((free_gb - 0.9) / 0.6)))
+
+
+def synthesize_shared(prepared, gpu_run, create_cpu_run, emit):
+	"""Shares the chunks between the GPU and the processor, and calls emit(index, samples) in order.
+
+	gpu_run and the function create_cpu_run(helpers) returns both turn a prepared chunk into samples.
+	The processor joins only after the GPU has finished one chunk, so a GPU failure shows first.
+	A GPU failure is raised to the caller; a processor failure leaves its chunk to the GPU.
+	Returns the number of chunks made by each and the number of processor helpers.
+	"""
+	condition = threading.Condition()
+	waiting = list(range(len(prepared)))
+	ready = {}
+	made = {"gpu": 0, "cpu": 0}
+	seconds_per_char = {}
+	errors = []
+	stopping = False
+	sizes = [item[0] for item in prepared]
+	helpers = []
+	helper_count = 0
+
+	def worth_taking():
+		# Near the end, a slower processor would keep everyone waiting for its last chunk
+		if "gpu" not in seconds_per_char or "cpu" not in seconds_per_char:
+			return True
+		left_after = sum(sizes[i] for i in waiting[1:])
+		return left_after * seconds_per_char["gpu"] > sizes[waiting[0]] * seconds_per_char["cpu"]
+
+	def work(device, run):
+		while True:
+			with condition:
+				while not stopping and not waiting and len(ready) + made["written"] < len(prepared):
+					condition.wait()
+				if stopping or not waiting or (device == "cpu" and not worth_taking()):
+					return
+				index = waiting.pop(0)
+			started = time.monotonic()
+			try:
+				samples = run(prepared[index][1])
+			except Exception as error:
+				with condition:
+					waiting.insert(0, index)
+					if device == "gpu":
+						errors.append(error)
+					else:
+						print(f"A CPU helper stopped: {error}", file=sys.stderr, flush=True)
+					condition.notify_all()
+				return
+			with condition:
+				seconds_per_char[device] = (time.monotonic() - started) / max(1, sizes[index])
+				ready[index] = samples
+				made[device] += 1
+				condition.notify_all()
+
+	def start(device, run):
+		thread = threading.Thread(target=work, args=(device, run), daemon=True)
+		thread.start()
+		helpers.append(thread)
+
+	made["written"] = 0
+	start("gpu", gpu_run)
+	joined = False
+	try:
+		while made["written"] < len(prepared):
+			with condition:
+				while made["written"] not in ready and not errors and not (made["gpu"] and not joined):
+					condition.wait()
+				if errors:
+					raise errors[0]
+				samples = ready.pop(made["written"], None)
+			if not joined and made["gpu"]:
+				joined = True
+				# Loading a second model is not worth it for a short script
+				if len(waiting) >= 3:
+					helper_count = cpu_helpers(free_memory_gb())
+				if helper_count:
+					try:
+						cpu_run = create_cpu_run(helper_count)
+						for _ in range(helper_count):
+							start("cpu", cpu_run)
+					except Exception as error:
+						print(f"Could not start the CPU helpers: {error}", file=sys.stderr, flush=True)
+						helper_count = 0
+			if samples is not None:
+				emit(made["written"], samples)
+				with condition:
+					made["written"] += 1
+					condition.notify_all()
+	finally:
+		with condition:
+			stopping = True
+			condition.notify_all()
+		for thread in helpers:
+			thread.join()
+	return made["gpu"], made["cpu"], helper_count
 
 
 def apply_speed(samples, speed):
@@ -230,84 +354,101 @@ def run_onnx(args, text):
 	import onnxruntime as ort
 	from kokoro_onnx import Kokoro
 
-	# The DirectML provider does not allow concurrent runs, so only the CPU works in parallel
+	# The DirectML provider does not allow concurrent runs, so the GPU takes one chunk at a time
 	jobs = parallel_jobs() if args.cpu else 1
 
-	def create_session(provider, model_path, provider_options=None):
+	def create_session(provider, model_path, threads=0):
 		options = ort.SessionOptions()
-		if jobs > 1:
-			# Share the physical cores between the chunks running at once
-			options.intra_op_num_threads = max(1, (os.cpu_count() or 1) // 2 // jobs)
+		if threads:
+			options.intra_op_num_threads = threads
 		options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 		options.enable_mem_pattern = False
 		options.log_severity_level = 3
-		provider_spec = (provider, provider_options) if provider_options else provider
-		return ort.InferenceSession(model_path, sess_options=options, providers=[provider_spec])
+		return ort.InferenceSession(model_path, sess_options=options, providers=[provider])
 
-	def synthesize_in_parallel(engine):
+	def prepare_chunks(engine):
+		"""Turns the script into (characters, (style, batches)) items.
+
+		This runs on one thread because the phoneme library is not safe to call from several.
+		"""
 		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
 		chunks = [(chunk, voice) for segment, voice in segments for chunk in split_text(segment)]
 		if not chunks:
 			raise ValueError("The text produced no speech batches")
-
-		def synthesize_chunk(item):
-			chunk, voice = item
+		prepared = []
+		for chunk, voice in chunks:
 			# The same batches and pauses that create_stream produces
 			style, _, batches = engine._prepare(chunk, voice, args.speed, args.lang, False, 0.25, 0.1)
+			prepared.append((len(chunk), (style, batches)))
+		return [chunk for chunk, _ in chunks], prepared
+
+	def runner(engine):
+		def run(item):
+			style, batches = item
 			return np.concatenate([engine._create_batch(phonemes, style, args.speed, True, pause)[0]
 				for phonemes, pause in batches])
+		return run
 
+	def write_speech(chunks, produce):
+		"""produce(emit) must call emit(index, samples) for every chunk, in order."""
 		timings = []
-		with wave.open(args.output, "wb") as output, ThreadPoolExecutor(jobs) as pool:
-			output.setnchannels(1)
-			output.setsampwidth(2)
-			output.setframerate(24000)
-			results = zip(chunks, pool.map(synthesize_chunk, chunks))
-			for completed, ((chunk, _), samples) in enumerate(results, 1):
-				pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
-				output.writeframes(pcm.tobytes())
-				timings.append((chunk, pcm.size / 24000))
-				print(f"PROGRESS {completed} {len(chunks)}", flush=True)
-		write_captions(args.output + ".captions.srt", timings)
-
-	async def synthesize(engine):
-		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
-		chunks = [(chunk, voice) for segment, voice in segments for chunk in split_text(segment)]
-		total = sum(len(engine._prepare(chunk, voice, args.speed, args.lang, False, 0.25, 0.1)[2])
-			for chunk, voice in chunks)
-		timings = []
-		if total < 1:
-			raise ValueError("The text produced no speech batches")
 		with wave.open(args.output, "wb") as output:
 			output.setnchannels(1)
 			output.setsampwidth(2)
 			output.setframerate(24000)
-			completed = 0
-			for chunk, voice in chunks:
-				frames = 0
-				async for samples, sample_rate in engine.create_stream(
-						chunk, voice, speed=args.speed, lang=args.lang):
-					if sample_rate != 24000:
-						raise RuntimeError("Kokoro returned an unsupported sample rate")
-					pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
-					output.writeframes(pcm.tobytes())
-					frames += pcm.size
-					completed += 1
-					print(f"PROGRESS {completed} {total}", flush=True)
-				timings.append((chunk, frames / 24000))
+
+			def emit(index, samples):
+				pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
+				output.writeframes(pcm.tobytes())
+				timings.append((chunks[index], pcm.size / 24000))
+				print(f"PROGRESS {index + 1} {len(chunks)}", flush=True)
+
+			result = produce(emit)
 		write_captions(args.output + ".captions.srt", timings)
+		return result, sum(seconds for _, seconds in timings)
+
+	def synthesize_on_cpu(engine):
+		chunks, prepared = prepare_chunks(engine)
+
+		def produce(emit):
+			with ThreadPoolExecutor(jobs) as pool:
+				for index, samples in enumerate(pool.map(runner(engine), [item for _, item in prepared])):
+					emit(index, samples)
+
+		write_speech(chunks, produce)
+
+	def synthesize_on_gpu(engine):
+		chunks, prepared = prepare_chunks(engine)
+		started = time.monotonic()
+		free_at_start = free_memory_gb()
+
+		def create_cpu_run(helpers):
+			cores = max(1, (os.cpu_count() or 1) // 2 - 1)
+			session = create_session("CPUExecutionProvider", args.model, threads=max(1, cores // helpers))
+			return runner(Kokoro.from_session(session, args.voices))
+
+		(by_gpu, by_cpu, helpers), audio_seconds = write_speech(chunks,
+			lambda emit: synthesize_shared(prepared, runner(engine), create_cpu_run, emit))
+		# Lets the speed be compared between runs
+		report = os.path.join(os.path.dirname(os.path.abspath(args.model)), "last-speech-speed.txt")
+		try:
+			with open(report, "w", encoding="utf-8") as output:
+				output.write(f"Audio made: {audio_seconds:.1f} seconds\n"
+					f"Time taken: {time.monotonic() - started:.1f} seconds\n"
+					f"Chunks by GPU: {by_gpu}\nChunks by CPU: {by_cpu}\nCPU helpers: {helpers}\n"
+					f"Free memory at start: {free_at_start:.1f} GB\n")
+		except OSError as error:
+			print(f"Could not save the speed report: {error}", file=sys.stderr, flush=True)
 
 	providers = ort.get_available_providers()
 	if "CPUExecutionProvider" not in providers:
 		raise RuntimeError("ONNX Runtime CPU provider is unavailable. Available providers: " + ", ".join(providers))
 
 	if args.cpu:
-		session = create_session("CPUExecutionProvider", args.model)
-		engine = Kokoro.from_session(session, args.voices)
-		if jobs > 1:
-			synthesize_in_parallel(engine)
-		else:
-			asyncio.run(synthesize(engine))
+		# Share the physical cores between the chunks running at once
+		threads = max(1, (os.cpu_count() or 1) // 2 // jobs) if jobs > 1 else 0
+		session = create_session("CPUExecutionProvider", args.model, threads)
+		synthesize_on_cpu(Kokoro.from_session(session, args.voices))
 		return
 
 	provider = "DmlExecutionProvider"
@@ -325,7 +466,7 @@ def run_onnx(args, text):
 				+ ", ".join(session.get_providers())
 			)
 		engine = Kokoro.from_session(session, args.voices)
-		asyncio.run(synthesize(engine))
+		synthesize_on_gpu(engine)
 	except Exception as gpu_error:
 		print(f"DirectML GPU synthesis failed: {gpu_error}", file=sys.stderr, flush=True)
 		print("GPU_FAILED", flush=True)
