@@ -8248,6 +8248,59 @@ namespace
 		}
 	}
 
+	// True when the tool behind a Help menu download or install entry is already on this computer.
+	bool HelpToolInstalled(UINT command)
+	{
+		const auto exists = [](const std::wstring& path)
+		{
+			return !path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+		};
+		const auto voice = [&](const wchar_t* name)
+		{
+			const std::wstring folder = GetDownloadDirectory();
+			const std::wstring model = folder + L"\\" + name + L".onnx";
+			return !folder.empty() && exists(model) && exists(model + L".json");
+		};
+		switch (command)
+		{
+		case IDM_DOWNLOAD_PIPER: return exists(g_piperExecutable);
+		case IDM_DOWNLOAD_AMY: return voice(L"en_US-amy-medium");
+		case IDM_DOWNLOAD_LESSAC: return voice(L"en_US-lessac-medium");
+		case IDM_DOWNLOAD_LESSAC_HIGH: return voice(L"en_US-lessac-high");
+		case IDM_DOWNLOAD_LJSPEECH_HIGH: return voice(L"en_US-ljspeech-high");
+		case IDM_DOWNLOAD_LIBRITTS_HIGH: return voice(L"en_US-libritts-high");
+		case IDM_INSTALL_KOKORO: return KokoroRuntimeReady(false, 1);
+		case IDM_INSTALL_KOKORO_OPENVINO: return KokoroRuntimeReady(true, 1);
+		case IDM_INSTALL_KOKORO_OPENVINO_FP16: return KokoroRuntimeReady(true, 2);
+		case IDM_INSTALL_KINYARWANDA: return KinyarwandaRuntimeReady();
+		case IDM_INSTALL_WHISPER: return WhisperRuntimeReady();
+		case IDM_DOWNLOAD_FFMPEG: return exists(g_ffmpegExecutable);
+		case IDM_INSTALL_SINGING_ENGINE: return exists(g_singingEngineExecutable);
+		default: return false;
+		}
+	}
+
+	// Refills the Help menu each time it opens, leaving out what is already installed.
+	// A tool that is deleted later shows up again.
+	void RefreshHelpMenu(HMENU helpMenu)
+	{
+		const HMENU full = LoadMenuW(g_instance, MAKEINTRESOURCEW(IDC_AUDIOMAKE));
+		if (!full) return;
+		const HMENU source = GetSubMenu(full, 2);
+		while (source && GetMenuItemCount(helpMenu) > 0) DeleteMenu(helpMenu, 0, MF_BYPOSITION);
+		for (int index = 0; source && index < GetMenuItemCount(source); ++index)
+		{
+			wchar_t text[160]{};
+			MENUITEMINFOW item{ sizeof(item) };
+			item.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING;
+			item.dwTypeData = text;
+			item.cch = ARRAYSIZE(text);
+			if (GetMenuItemInfoW(source, index, TRUE, &item) && !HelpToolInstalled(item.wID))
+				InsertMenuItemW(helpMenu, GetMenuItemCount(helpMenu), TRUE, &item);
+		}
+		DestroyMenu(full);
+	}
+
 	void LayoutControls(HWND window)
 	{
 		RECT client{};
@@ -8622,6 +8675,13 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 		}
 		break;
 	}
+	case WM_INITMENUPOPUP:
+		if (reinterpret_cast<HMENU>(wParam) == GetSubMenu(GetMenu(window), 2))
+		{
+			RefreshHelpMenu(reinterpret_cast<HMENU>(wParam));
+			return 0;
+		}
+		break;
 	case WM_TIMER:
 		if (wParam == AudioProgressTimerId && g_audioGenerationRunning)
 		{
