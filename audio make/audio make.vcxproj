@@ -141,6 +141,7 @@
   <ItemGroup>
     <ClInclude Include="audio make.h" />
     <ClInclude Include="BatchPlanner.h" />
+    <ClInclude Include="Cancellation.h" />
     <ClInclude Include="CaptionTimings.h" />
     <ClInclude Include="Loudness.h" />
     <ClInclude Include="UiTheme.h" />

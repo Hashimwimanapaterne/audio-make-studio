@@ -27,6 +27,7 @@
 #include <atomic>
 #include <filesystem>
 #include <thread>
+#include "Cancellation.h"
 #include "CaptionTimings.h"
 #include "Loudness.h"
 #include "UiTheme.h"
@@ -406,6 +407,13 @@ namespace
 	std::wstring g_videoWavPath;    // narration WAV the running video export reads
 	std::wstring g_audioOutputPath; // WAV the running audio or song task writes
 	std::wstring g_videoStatus;     // latest video progress, shown beside audio progress
+	CancelScope g_speechCancel;     // audio and song generation
+	CancelScope g_videoCancel;      // video export, including the narration it generates
+	ULONGLONG g_speechStartedAt = 0;
+	ULONGLONG g_videoStartedAt = 0;
+	HWND g_cancelButton = nullptr;
+	constexpr int CancelButtonId = 1090;
+	const HRESULT CancelledResult = HRESULT_FROM_WIN32(ERROR_CANCELLED);
 
 	// One speech job (audio, song or video narration) and one video export may run together.
 	bool SpeechBusy()
@@ -737,8 +745,26 @@ namespace
 		EnableWindow(g_previewVideoButton, ready);
 	}
 
+	ULONGLONG CurrentFileTime()
+	{
+		FILETIME now{};
+		GetSystemTimeAsFileTime(&now);
+		return (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+	}
+
+	// Removes a half-written output, but leaves a file this task never touched.
+	void DeleteIfWrittenSince(const std::wstring& path, ULONGLONG since)
+	{
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return;
+		const ULONGLONG written = (static_cast<ULONGLONG>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+			data.ftLastWriteTime.dwLowDateTime;
+		if (written >= since) DeleteFileW(path.c_str());
+	}
+
 	void UpdateCharacterCount()
 	{
+		if (g_cancelButton) EnableWindow(g_cancelButton, g_audioGenerationRunning || g_videoGenerationRunning);
 		UpdateToolsStatus();
 		const int length = GetWindowTextLengthW(g_editor);
 		wchar_t text[64]{};
@@ -1377,8 +1403,8 @@ namespace
 		STARTUPINFOW startup{};
 		startup.cb = sizeof(startup);
 		PROCESS_INFORMATION process{};
-		if (!CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
-			CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+		if (!StartProcess(executable.c_str(), mutableCommand.data(), FALSE, CREATE_NO_WINDOW,
+			nullptr, &startup, &process))
 		{
 			return HRESULT_FROM_WIN32(GetLastError());
 		}
@@ -2450,8 +2476,8 @@ namespace
 		std::vector<wchar_t> mutableCommand(command.begin(), command.end());
 		mutableCommand.push_back(L'\0');
 		PostMessageW(owner, AudioStatusMessage, 0, reinterpret_cast<LPARAM>(status));
-		const BOOL created = CreateProcessW(python.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, workingDirectory.c_str(), &startup, &process);
+		const BOOL created = StartProcess(python.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+			workingDirectory.c_str(), &startup, &process);
 		const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
 		CloseHandle(log);
 		CloseHandle(nullInput);
@@ -3386,8 +3412,8 @@ namespace
 		startup.hStdError = errorLog;
 		PROCESS_INFORMATION process{};
 		failedStep = L"Starting the local Piper engine";
-		const BOOL created = CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr,
-			TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process);
+		const BOOL created = StartProcess(executable.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+			nullptr, &startup, &process);
 		CloseHandle(childInput);
 		CloseHandle(nullOutput);
 		CloseHandle(errorLog);
@@ -5449,8 +5475,8 @@ namespace
 		startup.hStdError = errorLog;
 		PROCESS_INFORMATION process{};
 		PostVideoStatus(owner, L"Stage 1/3: Starting Whisper caption alignment...");
-		const BOOL created = CreateProcessW(executable.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, folder.c_str(), &startup, &process);
+		const BOOL created = StartProcess(executable.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+			folder.c_str(), &startup, &process);
 		CloseHandle(nullOutput);
 		CloseHandle(errorLog);
 		if (!created)
@@ -5623,7 +5649,7 @@ namespace
 		PROCESS_INFORMATION process{};
 		std::vector<wchar_t> mutableCommand(command.begin(), command.end());
 		mutableCommand.push_back(L'\0');
-		if (!CreateProcessW(nullptr, mutableCommand.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+		if (!StartProcess(nullptr, mutableCommand.data(), TRUE, CREATE_NO_WINDOW,
 			workingDirectory.empty() ? nullptr : workingDirectory.c_str(), &startup, &process))
 		{
 			const HRESULT error = HRESULT_FROM_WIN32(GetLastError());
@@ -6040,9 +6066,8 @@ namespace
 			startup.hStdOutput = nullOutput;
 			startup.hStdError = errorLog;
 			PROCESS_INFORMATION process{};
-			const BOOL created = CreateProcessW(ffmpegExecutable.c_str(), mutableCommand.data(), nullptr, nullptr,
-				TRUE, CREATE_NO_WINDOW, nullptr, renderWorkingDirectory.empty() ? nullptr : renderWorkingDirectory.c_str(),
-				&startup, &process);
+			const BOOL created = StartProcess(ffmpegExecutable.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW,
+			renderWorkingDirectory.empty() ? nullptr : renderWorkingDirectory.c_str(), &startup, &process);
 			CloseHandle(nullOutput);
 			CloseHandle(errorLog);
 			if (!created)
@@ -6124,8 +6149,13 @@ namespace
 			std::vector<std::wstring> temporaryFiles;
 			auto cleanUp = [&]()
 			{
-				for (const auto& file : temporaryFiles) DeleteFileW(file.c_str());
-				RemoveDirectoryW(partsFolder.c_str());
+				// A process that was just stopped can hold its files for a moment
+				for (int attempt = 0; attempt < 20; ++attempt)
+				{
+					for (const auto& file : temporaryFiles) DeleteFileW(file.c_str());
+					if (RemoveDirectoryW(partsFolder.c_str()) || GetLastError() != ERROR_DIR_NOT_EMPTY) break;
+					Sleep(100);
+				}
 			};
 			auto writeText = [&](const std::wstring& path, const std::wstring& text)
 			{
@@ -6178,8 +6208,10 @@ namespace
 			std::atomic<bool> failed{ false };
 			std::mutex failureLock;
 			HRESULT failure = S_OK;
+			CancelScope* const cancelScope = t_cancelScope;
 			auto renderParts = [&]()
 			{
+				const UseCancelScope useScope(cancelScope);
 				for (size_t index = nextPart++; index < commands.size() && !failed; index = nextPart++)
 				{
 					std::wstring error;
@@ -6256,7 +6288,7 @@ namespace
 			result = render(GetOptimalEncoderOptions(true, g_performanceSettings.renderProfile), L"Quick Sync GPU", qsvError);
 			usedHardwareEncoder = SUCCEEDED(result);
 		}
-		if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE))
+		if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE) && !TaskCancelled())
 		{
 			usedCpuFallback = preferHardwareEncoder;
 			if (preferHardwareEncoder && GetFileAttributesW(logPath.c_str()) != INVALID_FILE_ATTRIBUTES)
@@ -6517,8 +6549,8 @@ namespace
 		startup.hStdOutput = nullOutput;
 		startup.hStdError = errorLog;
 		PROCESS_INFORMATION process{};
-		const BOOL created = CreateProcessW(ffmpegExecutable.c_str(), mutableCommand.data(), nullptr, nullptr,
-			TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+		const BOOL created = StartProcess(ffmpegExecutable.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW,
+			nullptr, &startup, &process);
 		CloseHandle(nullOutput);
 		CloseHandle(errorLog);
 		if (!created)
@@ -6642,6 +6674,7 @@ namespace
 	DWORD WINAPI GenerateVideoWorker(void* parameter)
 	{
 		const StayAwake stayAwake;
+		const UseCancelScope useScope(&g_videoCancel);
 		std::unique_ptr<VideoGenerationTask> task(static_cast<VideoGenerationTask*>(parameter));
 		const ULONGLONG totalStart = GetTickCount64();
 		task->result = S_OK;
@@ -6675,6 +6708,7 @@ namespace
 						task->wavPath, task->speechRate, task->speechFailedStep, task->speechErrorDetail);
 				}
 
+				if (SUCCEEDED(task->result) && TaskCancelled()) task->result = CancelledResult;
 				if (SUCCEEDED(task->result))
 				{
 					task->speechFailedStep = L"Making the generated narration comfortably loud without clipping";
@@ -6709,6 +6743,7 @@ namespace
 					task->errorMessage = L"This selection produces more than 3 minutes of speech. Select a shorter passage for a YouTube Short.";
 				}
 			}
+			if (SUCCEEDED(task->result) && TaskCancelled()) task->result = CancelledResult;
 			if (SUCCEEDED(task->result))
 			{
 				task->result = CreateYouTubeVideo(task->owner, task->ffmpegExecutable, task->wavPath, task->narration,
@@ -6737,6 +6772,8 @@ namespace
 			}
 			task->result = E_FAIL;
 		}
+		// A video that was already finished when Cancel was pressed is kept
+		if (FAILED(task->result) && TaskCancelled()) task->result = CancelledResult;
 		if ((task->generateNarration || task->cleanupWavAfterExport) && SUCCEEDED(task->result) && !task->wavPath.empty())
 		{
 			DeleteFileW(task->wavPath.c_str());
@@ -6996,6 +7033,8 @@ namespace
 			if (task->generateNarration && !task->wavPath.empty()) DeleteFileW(task->wavPath.c_str());
 			return;
 		}
+		g_videoCancel.Reset();
+		g_videoStartedAt = CurrentFileTime();
 		g_videoGenerationRunning = true;
 		g_videoNarrationGeneration = generateNarration;
 		g_videoWavPath = task->wavPath;
@@ -7214,6 +7253,21 @@ namespace
 		EnableWindow(g_editor, TRUE);
 		EnableWindow(g_rateSlider, TRUE);
 		UpdateCharacterCount();
+		if (task->result == CancelledResult && g_videoCancel.Requested())
+		{
+			DeleteIfWrittenSince(task->outputPath, g_videoStartedAt);
+			for (const wchar_t* suffix : { L".filtergraph.txt", L".ffmpeg.log", L".ffmpeg-qsv.log" })
+				DeleteIfWrittenSince(task->outputPath + suffix, g_videoStartedAt);
+			if ((task->generateNarration || task->cleanupWavAfterExport) && !task->wavPath.empty())
+			{
+				DeleteFileW(task->wavPath.c_str());
+				DeleteFileW(CaptionTimingsPath(task->wavPath).c_str());
+			}
+			const bool queueStopped = g_exportQueueRunning;
+			g_exportQueueRunning = false;
+			SetStatus(queueStopped ? L"Video export cancelled. The export queue is stopped." : L"Video export cancelled.");
+			return;
+		}
 		if (FAILED(task->result))
 		{
 			wchar_t code[32]{};
@@ -7450,8 +7504,8 @@ namespace
 		startup.hStdError = errorLog;
 		PROCESS_INFORMATION process{};
 		failedStep = useOpenVino ? L"Starting the Kokoro OpenVINO GPU worker" : L"Starting the Kokoro DirectML worker";
-		const BOOL created = CreateProcessW(python.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
-			CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, folder.c_str(), &startup, &process);
+		const BOOL created = StartProcess(python.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+			folder.c_str(), &startup, &process);
 		CloseHandle(childInput);
 		CloseHandle(childOutput);
 		CloseHandle(errorLog);
@@ -7562,8 +7616,13 @@ namespace
 			errorDetail = ReadUtf8File(logPath);
 		}
 		DeleteFileW(logPath.c_str());
+		if (TaskCancelled()) return CancelledResult;
 		if (gpuFailed)
 		{
+			// Keep the reason: fixing the GPU is a much bigger speed-up than the CPU fallback
+			std::ofstream gpuLog(GetKokoroDirectory() + L"\\last-gpu-error.txt", std::ios::binary | std::ios::trunc);
+			const std::string gpuReason = ToUtf8(errorDetail);
+			gpuLog.write(gpuReason.data(), static_cast<std::streamsize>(gpuReason.size()));
 			KokoroCpuFallbackPrompt prompt;
 			SendMessageW(owner, KokoroCpuFallbackPromptMessage, static_cast<WPARAM>(useOpenVino), reinterpret_cast<LPARAM>(&prompt));
 			if (!prompt.accepted)
@@ -7660,6 +7719,7 @@ namespace
 		}
 		for (size_t index = 0; index < segments.size(); ++index)
 		{
+			if (TaskCancelled()) return CancelledResult;
 			wchar_t temporaryFile[MAX_PATH]{};
 			if (!GetTempFileNameW(temporaryFolder, L"AMP", 0, temporaryFile))
 			{
@@ -7769,6 +7829,7 @@ namespace
 
 	DWORD WINAPI GenerateSungSongWorker(void* parameter)
 	{
+		const UseCancelScope useScope(&g_speechCancel);
 		std::unique_ptr<SongGenerationTask> task(static_cast<SongGenerationTask*>(parameter));
 		std::wstring lyricsPath;
 		try
@@ -7807,8 +7868,8 @@ namespace
 					startup.hStdError = errorLog;
 					PROCESS_INFORMATION process{};
 					task->failedStep = L"Running ACE Music sung-song generation";
-					const BOOL created = CreateProcessW(task->executable.c_str(), mutableCommand.data(), nullptr, nullptr,
-						TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process);
+					const BOOL created = StartProcess(task->executable.c_str(), mutableCommand.data(), TRUE, CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+			nullptr, &startup, &process);
 					CloseHandle(nullDevice);
 					CloseHandle(errorLog);
 					if (!created) task->result = HRESULT_FROM_WIN32(GetLastError());
@@ -7848,6 +7909,7 @@ namespace
 			task->failedStep = L"Validating the generated WAV file";
 			task->result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 		}
+		if (FAILED(task->result) && TaskCancelled()) task->result = CancelledResult;
 		if (!lyricsPath.empty()) DeleteFileW(lyricsPath.c_str());
 		SongGenerationTask* completedTask = task.release();
 		if (!PostMessageW(completedTask->owner, SongCompleteMessage, 0, reinterpret_cast<LPARAM>(completedTask)))
@@ -7902,6 +7964,8 @@ namespace
 		task->lyrics = lyrics;
 		task->outputPath = std::move(outputPath);
 		task->durationSeconds = options.durationSeconds;
+		g_speechCancel.Reset();
+		g_speechStartedAt = CurrentFileTime();
 		g_audioGenerationRunning = true;
 		g_audioOutputPath = task->outputPath;
 		g_songGenerationRunning = true;
@@ -7939,6 +8003,12 @@ namespace
 		EnableWindow(g_speechEngineCombo, TRUE);
 		StopAudioProgress(task->owner);
 		UpdateCharacterCount();
+		if (task->result == CancelledResult && g_speechCancel.Requested())
+		{
+			DeleteIfWrittenSince(task->outputPath, g_speechStartedAt);
+			SetStatus(L"Song generation cancelled.");
+			return;
+		}
 		if (FAILED(task->result))
 		{
 			SetStatus(L"Sung-song generation failed.");
@@ -7961,6 +8031,7 @@ namespace
 	DWORD WINAPI GenerateAudioWorker(void* parameter)
 	{
 		const StayAwake stayAwake;
+		const UseCancelScope useScope(&g_speechCancel);
 		std::unique_ptr<AudioGenerationTask> task(static_cast<AudioGenerationTask*>(parameter));
 		SetEncodingProcessPriority();  // Set high priority for encoding performance
 		try
@@ -8008,6 +8079,7 @@ namespace
 			task->failedStep = L"Making the generated speech comfortably loud without clipping";
 			task->result = NormalizeSpeechWav(task->outputPath);
 		}
+		if (FAILED(task->result) && TaskCancelled()) task->result = CancelledResult;
 		AudioGenerationTask* completedTask = task.release();
 		if (!PostMessageW(completedTask->owner, AudioCompleteMessage, 0, reinterpret_cast<LPARAM>(completedTask)))
 		{
@@ -8113,6 +8185,8 @@ namespace
 		g_kokoroProgressCurrent = 0;
 		g_kokoroProgressTotal = 0;
 
+		g_speechCancel.Reset();
+		g_speechStartedAt = CurrentFileTime();
 		g_audioGenerationRunning = true;
 		g_audioOutputPath = task->outputPath;
 		EnableWindow(g_previewButton, FALSE);
@@ -8175,6 +8249,14 @@ namespace
 		StopAudioProgress(task->owner);
 		UpdateCharacterCount();
 		EnableWindow(g_previewButton, SUCCEEDED(task->result));
+		if (task->result == CancelledResult && g_speechCancel.Requested())
+		{
+			DeleteIfWrittenSince(task->outputPath, g_speechStartedAt);
+			DeleteIfWrittenSince(CaptionTimingsPath(task->outputPath), g_speechStartedAt);
+			SetStatus(L"Audio generation cancelled.");
+			delete task;
+			return;
+		}
 
 		if (FAILED(task->result))
 		{
@@ -8436,6 +8518,33 @@ namespace
 		AddUninstallMenu(helpMenu);
 	}
 
+	void CancelRunningTasks(HWND owner)
+	{
+		bool cancelSpeech = g_audioGenerationRunning;
+		bool cancelVideo = g_videoGenerationRunning;
+		if (cancelSpeech && cancelVideo)
+		{
+			const int choice = MessageBoxW(owner,
+				L"Audio and video are both running.\n\nYes: cancel the video export.\nNo: cancel the audio generation.\nCancel: keep both running.",
+				L"Cancel which task?", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+			if (choice != IDYES && choice != IDNO) return;
+			cancelVideo = choice == IDYES;
+			cancelSpeech = choice == IDNO;
+		}
+		else if (!(cancelSpeech || cancelVideo) || MessageBoxW(owner,
+			cancelVideo ? L"Cancel this video export? The unfinished video is deleted."
+				: L"Cancel this audio generation? The unfinished file is deleted.",
+			L"Cancel task", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+		{
+			return;
+		}
+		// The task may have finished while the question was open
+		if (cancelVideo && g_videoGenerationRunning) g_videoCancel.Cancel();
+		if (cancelSpeech && g_audioGenerationRunning) g_speechCancel.Cancel();
+		if ((cancelVideo && g_videoGenerationRunning) || (cancelSpeech && g_audioGenerationRunning))
+			SetStatus(L"Cancelling...");
+	}
+
 	void LayoutControls(HWND window)
 	{
 		RECT client{};
@@ -8518,8 +8627,8 @@ namespace
 		place(1103, inner, row + 8, 52, 22);
 		place(1104, 0, 0, 0, 0);
 		place(1105, 0, 0, 0, 0);
-		MoveWindow(g_rateSlider, inner + 56, row + 3, 160, 32, TRUE);
-		MoveWindow(g_rateValue, inner + 222, row + 8, 96, 22, TRUE);
+		MoveWindow(g_rateSlider, inner + 56, row + 3, 110, 32, TRUE);
+		MoveWindow(g_rateValue, inner + 172, row + 8, 96, 22, TRUE);
 		int right = margin + contentWidth - pad;
 		auto action = [&](HWND button, int w)
 		{
@@ -8527,11 +8636,12 @@ namespace
 			MoveWindow(button, right, row, w, 40, TRUE);
 			right -= 8;
 		};
-		action(g_generateButton, 140);
-		action(g_videoButton, 120);
-		action(g_previewVideoButton, 130);
-		action(g_previewButton, 92);
-		action(g_clearButton, 74);
+		action(g_generateButton, 134);
+		action(g_videoButton, 112);
+		action(g_previewVideoButton, 124);
+		action(g_previewButton, 88);
+		action(g_clearButton, 66);
+		action(g_cancelButton, 76);
 		InvalidateRect(window, nullptr, TRUE);
 	}
 
@@ -8631,6 +8741,8 @@ namespace
 			0, 0, 0, 0, window, nullptr, instance, nullptr);
 		g_clearButton = CreateWindowW(L"BUTTON", L"Clear", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(ClearButtonId), instance, nullptr);
+		g_cancelButton = CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED,
+			0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(CancelButtonId)), instance, nullptr);
 		g_previewButton = CreateWindowW(L"BUTTON", L"Play last", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(PreviewButtonId), instance, nullptr);
 		g_generateButton = CreateWindowW(L"BUTTON", L"Generate WAV", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
@@ -8643,6 +8755,7 @@ namespace
 		SetControlFont(heading);
 		SetControlFont(g_editor);
 		SetControlFont(g_clearButton);
+		SetControlFont(g_cancelButton);
 		SetControlFont(g_previewButton);
 		SetControlFont(g_generateButton);
 		SetControlFont(g_previewVideoButton);
@@ -8674,6 +8787,7 @@ namespace
 		SendMessageW(g_editor, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
 		theme::AddTooltip(window, g_generateButton, L"Create a WAV audio file from your script");
 		theme::AddTooltip(window, g_videoButton, L"Create an MP4 video with narration and captions");
+		theme::AddTooltip(window, g_cancelButton, L"Stop the running audio or video task");
 		theme::AddTooltip(window, g_previewVideoButton, L"Render a short sample of the video first");
 		theme::AddTooltip(window, g_previewButton, L"Play the last audio you generated");
 		theme::AddTooltip(window, g_imagesButton, L"Pick the pictures or clips shown in your video");
@@ -9073,6 +9187,9 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 			{
 				MessageBoxW(window, L"Windows could not play the generated WAV file.", L"Playback failed", MB_OK | MB_ICONERROR);
 			}
+			return 0;
+		case CancelButtonId:
+			CancelRunningTasks(window);
 			return 0;
 		case ClearButtonId:
 			SetWindowTextW(g_editor, L"");
