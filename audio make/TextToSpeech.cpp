@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include "BatchPlanner.h"
 #include <atomic>
+#include <filesystem>
 #include <thread>
 #include "CaptionTimings.h"
 #include "Loudness.h"
@@ -8280,6 +8281,139 @@ namespace
 		}
 	}
 
+	// Tools this app downloads. Only their files under the app's downloads folder are ever deleted.
+	struct DownloadedTool
+	{
+		const wchar_t* name;
+		const wchar_t* paths[2]; // relative to the downloads folder; a folder or a file
+	};
+
+	constexpr DownloadedTool DownloadedTools[] = {
+		{ L"Piper engine", { L"piper", L"piper_windows_amd64.zip" } },
+		{ L"Amy voice", { L"en_US-amy-medium.onnx", L"en_US-amy-medium.onnx.json" } },
+		{ L"Lessac voice (medium)", { L"en_US-lessac-medium.onnx", L"en_US-lessac-medium.onnx.json" } },
+		{ L"Lessac High voice", { L"en_US-lessac-high.onnx", L"en_US-lessac-high.onnx.json" } },
+		{ L"LJ Speech High voice", { L"en_US-ljspeech-high.onnx", L"en_US-ljspeech-high.onnx.json" } },
+		{ L"LibriTTS High voice", { L"en_US-libritts-high.onnx", L"en_US-libritts-high.onnx.json" } },
+		{ L"Kokoro (all engines and models)", { L"kokoro", nullptr } },
+		{ L"Kinyarwanda MMS voice", { L"kinyarwanda", nullptr } },
+		{ L"Whisper captions", { L"whisper", nullptr } },
+		{ L"FFmpeg", { L"ffmpeg", L"ffmpeg-release-essentials.zip" } },
+	};
+	constexpr UINT UninstallFirstCommand = 6000;
+
+	// True when any file of the tool is present, so a broken or partial install can be removed too.
+	bool ToolHasFiles(const DownloadedTool& tool)
+	{
+		const std::wstring downloads = GetDownloadDirectory();
+		if (downloads.empty()) return false;
+		for (const wchar_t* relative : tool.paths)
+		{
+			if (!relative) continue;
+			const std::filesystem::path path(downloads + L"\\" + relative);
+			std::error_code error;
+			if (std::filesystem::is_regular_file(path, error)) return true;
+			// The app creates some tool folders empty just by checking them.
+			if (std::filesystem::is_directory(path, error) && !std::filesystem::is_empty(path, error)) return true;
+		}
+		return false;
+	}
+
+	void AddUninstallMenu(HMENU helpMenu)
+	{
+		const HMENU tools = CreatePopupMenu();
+		if (!tools) return;
+		for (UINT index = 0; index < ARRAYSIZE(DownloadedTools); ++index)
+		{
+			if (ToolHasFiles(DownloadedTools[index]))
+				AppendMenuW(tools, MF_STRING, UninstallFirstCommand + index,
+					(std::wstring(DownloadedTools[index].name) + L"...").c_str());
+		}
+		if (GetMenuItemCount(tools) == 0)
+		{
+			DestroyMenu(tools);
+			return;
+		}
+		// Just above About
+		InsertMenuW(helpMenu, IDM_ABOUT, MF_BYCOMMAND | MF_POPUP, reinterpret_cast<UINT_PTR>(tools),
+			L"Uninstall downloaded tools");
+	}
+
+	void UninstallTool(HWND owner, const DownloadedTool& tool)
+	{
+		if (g_audioGenerationRunning || g_videoGenerationRunning || g_exportQueueRunning || g_voiceDownloadRunning ||
+			g_ffmpegSetupRunning || g_kokoroSetupRunning || g_kinyarwandaSetupRunning || g_whisperSetupRunning)
+		{
+			MessageBoxW(owner, L"Wait until the current generation, export or download finishes before uninstalling a tool.",
+				L"Task in progress", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+		const std::wstring downloads = GetDownloadDirectory();
+		if (downloads.empty()) return;
+		unsigned long long bytes = 0;
+		for (const wchar_t* relative : tool.paths)
+		{
+			if (!relative) continue;
+			const std::filesystem::path path(downloads + L"\\" + relative);
+			std::error_code error;
+			if (std::filesystem::is_regular_file(path, error))
+			{
+				const auto size = std::filesystem::file_size(path, error);
+				if (!error) bytes += size;
+				continue;
+			}
+			for (std::filesystem::recursive_directory_iterator entry(path, error), end; !error && entry != end; entry.increment(error))
+			{
+				std::error_code sizeError;
+				if (!entry->is_regular_file(sizeError)) continue;
+				const auto size = entry->file_size(sizeError);
+				if (!sizeError) bytes += size;
+			}
+		}
+		const std::wstring prompt = L"Uninstall " + std::wstring(tool.name) + L"?\n\nThis deletes about " +
+			std::to_wstring((bytes + 1024 * 1024 - 1) / (1024 * 1024)) + L" MB from:\n" + downloads +
+			L"\n\nYou can download it again from the Help menu.";
+		if (MessageBoxW(owner, prompt.c_str(), L"Uninstall tool", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+			return;
+
+		SetStatus((L"Uninstalling " + std::wstring(tool.name) + L"...").c_str());
+		const HCURSOR previous = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+		bool failed = false;
+		for (const wchar_t* relative : tool.paths)
+		{
+			if (!relative) continue;
+			std::error_code error;
+			std::filesystem::remove_all(std::filesystem::path(downloads + L"\\" + relative), error);
+			failed = failed || static_cast<bool>(error);
+		}
+		SetCursor(previous);
+
+		// Forget settings that pointed at a deleted file. A tool chosen from elsewhere is left alone.
+		const auto forgetIfDeleted = [&](std::wstring& path)
+		{
+			if (!path.empty() && _wcsnicmp(path.c_str(), downloads.c_str(), downloads.size()) == 0 &&
+				GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+				path.clear();
+		};
+		forgetIfDeleted(g_piperExecutable);
+		forgetIfDeleted(g_voiceModelPath);
+		forgetIfDeleted(g_ffmpegExecutable);
+		SaveSettings(owner);
+		if (g_piperExecutable.empty()) SetWindowTextW(g_piperButton, L"Set up Piper...");
+		if (g_ffmpegExecutable.empty()) SetWindowTextW(g_ffmpegButton, L"Set FFmpeg...");
+		RefreshVoiceModelDropdown();
+		UpdateSpeechEngineLabel();
+		UpdateCharacterCount();
+		if (failed)
+		{
+			SetStatus(L"Some files could not be deleted.");
+			MessageBoxW(owner, L"Some files could not be deleted. Close any program that is using them and try again.",
+				L"Uninstall incomplete", MB_OK | MB_ICONWARNING);
+			return;
+		}
+		SetStatus((std::wstring(tool.name) + L" uninstalled.").c_str());
+	}
+
 	// Refills the Help menu each time it opens, leaving out what is already installed.
 	// A tool that is deleted later shows up again.
 	void RefreshHelpMenu(HMENU helpMenu)
@@ -8299,6 +8433,7 @@ namespace
 				InsertMenuItemW(helpMenu, GetMenuItemCount(helpMenu), TRUE, &item);
 		}
 		DestroyMenu(full);
+		AddUninstallMenu(helpMenu);
 	}
 
 	void LayoutControls(HWND window)
@@ -8788,6 +8923,11 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 		}
 		return 0;
 	case WM_COMMAND:
+		if (LOWORD(wParam) >= UninstallFirstCommand && LOWORD(wParam) < UninstallFirstCommand + ARRAYSIZE(DownloadedTools))
+		{
+			UninstallTool(window, DownloadedTools[LOWORD(wParam) - UninstallFirstCommand]);
+			return 0;
+		}
 		switch (LOWORD(wParam))
 		{
 		case MainEditId:
