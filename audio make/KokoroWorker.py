@@ -1,8 +1,10 @@
 import argparse
 import asyncio
+import os
 import re
 import sys
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -31,6 +33,11 @@ def split_text(text, max_chars=400):
 	if current:
 		chunks.append(current)
 	return chunks
+
+
+def parallel_jobs():
+	"""How many chunks to synthesize at once: one for every four processor threads."""
+	return max(1, min((os.cpu_count() or 1) // 4, 4))
 
 
 def apply_speed(samples, speed):
@@ -144,13 +151,45 @@ def run_onnx(args, text):
 	import onnxruntime as ort
 	from kokoro_onnx import Kokoro
 
+	# The DirectML provider does not allow concurrent runs, so only the CPU works in parallel
+	jobs = parallel_jobs() if args.cpu else 1
+
 	def create_session(provider, provider_options=None):
 		options = ort.SessionOptions()
+		if jobs > 1:
+			# Share the physical cores between the chunks running at once
+			options.intra_op_num_threads = max(1, (os.cpu_count() or 1) // 2 // jobs)
 		options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 		options.enable_mem_pattern = False
 		options.log_severity_level = 3
 		provider_spec = (provider, provider_options) if provider_options else provider
 		return ort.InferenceSession(args.model, sess_options=options, providers=[provider_spec])
+
+	def synthesize_in_parallel(engine):
+		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
+		chunks = [(chunk, voice) for segment, voice in segments for chunk in split_text(segment)]
+		if not chunks:
+			raise ValueError("The text produced no speech batches")
+
+		def synthesize_chunk(item):
+			chunk, voice = item
+			# The same batches and pauses that create_stream produces
+			style, _, batches = engine._prepare(chunk, voice, args.speed, args.lang, False, 0.25, 0.1)
+			return np.concatenate([engine._create_batch(phonemes, style, args.speed, True, pause)[0]
+				for phonemes, pause in batches])
+
+		timings = []
+		with wave.open(args.output, "wb") as output, ThreadPoolExecutor(jobs) as pool:
+			output.setnchannels(1)
+			output.setsampwidth(2)
+			output.setframerate(24000)
+			results = zip(chunks, pool.map(synthesize_chunk, chunks))
+			for completed, ((chunk, _), samples) in enumerate(results, 1):
+				pcm = np.clip(samples * 32767.0, -32768, 32767).astype("<i2")
+				output.writeframes(pcm.tobytes())
+				timings.append((chunk, pcm.size / 24000))
+				print(f"PROGRESS {completed} {len(chunks)}", flush=True)
+		write_captions(args.output + ".captions.srt", timings)
 
 	async def synthesize(engine):
 		segments = speech_segments(text, args.podcast, args.voice, args.host_voice, args.guest_voice)
@@ -186,7 +225,10 @@ def run_onnx(args, text):
 	if args.cpu:
 		session = create_session("CPUExecutionProvider")
 		engine = Kokoro.from_session(session, args.voices)
-		asyncio.run(synthesize(engine))
+		if jobs > 1:
+			synthesize_in_parallel(engine)
+		else:
+			asyncio.run(synthesize(engine))
 		return
 
 	provider = "DmlExecutionProvider"

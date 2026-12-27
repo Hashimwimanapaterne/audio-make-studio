@@ -263,6 +263,7 @@ namespace
 	constexpr UINT FfmpegSetupCompleteMessage = WM_APP + 11;
 	constexpr UINT SongCompleteMessage = WM_APP + 12;
 	constexpr UINT KinyarwandaSetupCompleteMessage = WM_APP + 13;
+	constexpr UINT VideoNarrationDoneMessage = WM_APP + 14;
 	constexpr DWORD KinyarwandaEngineSelection = 25;
 	constexpr UINT AutosaveTimerId = 2;
 
@@ -401,6 +402,20 @@ namespace
 	DWORD g_lastAudioHostEngine = 1;
 	DWORD g_lastAudioGuestEngine = 1;
 	bool g_videoNarrationGeneration = false;
+	std::wstring g_videoWavPath;    // narration WAV the running video export reads
+	std::wstring g_audioOutputPath; // WAV the running audio or song task writes
+	std::wstring g_videoStatus;     // latest video progress, shown beside audio progress
+
+	// One speech job (audio, song or video narration) and one video export may run together.
+	bool SpeechBusy()
+	{
+		return g_audioGenerationRunning || g_videoNarrationGeneration;
+	}
+
+	bool SameFile(const std::wstring& first, const std::wstring& second)
+	{
+		return !first.empty() && _wcsicmp(first.c_str(), second.c_str()) == 0;
+	}
 	void RefreshVoiceModelDropdown();
 	void UpdateVideoButtons();
 
@@ -713,8 +728,10 @@ namespace
 			(useKinyarwanda ? KinyarwandaRuntimeReady() :
 				(useKokoro ? KokoroRuntimeReady(useOpenVino, openVinoModel) :
 					(!g_piperExecutable.empty() && !g_voiceModelPath.empty())));
-		const bool ready = !g_videoGenerationRunning && !g_audioGenerationRunning && !g_ffmpegExecutable.empty() &&
-			!g_videoScenes.empty() && (canReuseAudio || (scriptHasText && engineReady));
+		// While audio is being generated, a video can still be made from a saved WAV it is not overwriting
+		const bool reuseSavedAudio = canReuseAudio && !(g_audioGenerationRunning && SameFile(g_lastAudioPath, g_audioOutputPath));
+		const bool ready = !g_videoGenerationRunning && !g_ffmpegExecutable.empty() &&
+			!g_videoScenes.empty() && (reuseSavedAudio || (scriptHasText && engineReady && !SpeechBusy()));
 		EnableWindow(g_videoButton, ready);
 		EnableWindow(g_previewVideoButton, ready);
 	}
@@ -737,7 +754,7 @@ namespace
 			(useKinyarwanda ? KinyarwandaRuntimeReady() :
 				(usesKokoro ? KokoroRuntimeReady(useOpenVino, openVinoModel) :
 					(!g_piperExecutable.empty() && !g_voiceModelPath.empty())));
-		EnableWindow(g_generateButton, !g_audioGenerationRunning && !g_videoGenerationRunning && length > 0 && engineReady);
+		EnableWindow(g_generateButton, !SpeechBusy() && length > 0 && engineReady);
 		UpdateVideoButtons();
 	}
 
@@ -821,6 +838,17 @@ namespace
 			swprintf_s(status, L"Generating audio... %llu:%02llu:%02llu elapsed", hours, minutes, seconds);
 		else
 			swprintf_s(status, L"Generating audio... %02llu:%02llu elapsed", minutes, seconds);
+		if (g_videoGenerationRunning && !g_videoStatus.empty())
+		{
+			wchar_t elapsed[64]{};
+			if (g_audioGenerationUsesKokoro && g_kokoroProgressTotal > 0)
+				swprintf_s(elapsed, L"Speech %d%%, %02llu:%02llu", (g_kokoroProgressCurrent * 100) / g_kokoroProgressTotal,
+					hours * 60 + minutes, seconds);
+			else
+				swprintf_s(elapsed, L"Speech %02llu:%02llu", hours * 60 + minutes, seconds);
+			SetStatus((std::wstring(elapsed) + L"  |  " + g_videoStatus).c_str());
+			return;
+		}
 		SetStatus(status);
 	}
 
@@ -6661,6 +6689,10 @@ namespace
 					task->errorMessage = L"Speech generation failed while " + task->speechFailedStep + L".";
 					if (!task->speechErrorDetail.empty()) task->errorMessage += L"\n\n" + task->speechErrorDetail;
 				}
+				else
+				{
+					PostMessageW(task->owner, VideoNarrationDoneMessage, 0, 0);
+				}
 			}
 			if (SUCCEEDED(task->result) && task->shortsHighlight)
 			{
@@ -6774,9 +6806,9 @@ namespace
 	void StartVideoGeneration(HWND owner, bool preview, const QueuedVideoExport* queuedExport,
 		const std::wstring* scriptOverride = nullptr, bool verticalOutput = false, bool shortsHighlight = false)
 	{
-		if (g_videoGenerationRunning || g_audioGenerationRunning)
+		if (g_videoGenerationRunning)
 		{
-			MessageBoxW(owner, L"Wait for the current audio or video task to finish before starting another export.",
+			MessageBoxW(owner, L"Wait for the current video export to finish before starting another one.",
 				L"Task in progress", MB_OK | MB_ICONINFORMATION);
 			return;
 		}
@@ -6814,6 +6846,19 @@ namespace
 			: (useKinyarwanda ? KinyarwandaRuntimeReady()
 				: (useKokoro ? KokoroRuntimeReady(useOpenVino, openVinoModel)
 					: (!g_piperExecutable.empty() && !g_voiceModelPath.empty())));
+		if (generateNarration && g_audioGenerationRunning)
+		{
+			MessageBoxW(owner, L"Audio is being generated now. This video needs new narration, so start it when the audio is ready.",
+				L"Speech engine busy", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+		if (!generateNarration && g_audioGenerationRunning &&
+			SameFile(queuedExport ? queuedExport->wavPath : g_lastAudioPath, g_audioOutputPath))
+		{
+			MessageBoxW(owner, L"The narration WAV for this video is being rewritten now. Start the video when the audio is ready.",
+				L"Narration not ready", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
 		if (generateNarration && !narrationEngineReady)
 		{
 			MessageBoxW(owner, L"Set up a speech engine and choose a voice before creating the video. Use Help to install the selected Kokoro or Kinyarwanda model, or set up Piper and choose a Piper voice.",
@@ -6952,6 +6997,8 @@ namespace
 		}
 		g_videoGenerationRunning = true;
 		g_videoNarrationGeneration = generateNarration;
+		g_videoWavPath = task->wavPath;
+		g_videoStatus.clear();
 		if (generateNarration) StartAudioProgress(owner);
 		if (generateNarration && useKokoro && !g_podcastMode)
 		{
@@ -6960,11 +7007,14 @@ namespace
 			g_audioGenerationUsesKokoro = true;
 			g_audioGenerationUsesOpenVino = useOpenVino;
 		}
-		EnableWindow(g_generateButton, FALSE);
-		EnableWindow(g_speechEngineCombo, FALSE);
-		EnableWindow(g_editor, FALSE);
-		EnableWindow(g_rateSlider, FALSE);
-		UpdateVideoButtons();
+		// Only speech generation locks the script and voice controls
+		if (generateNarration)
+		{
+			EnableWindow(g_speechEngineCombo, FALSE);
+			EnableWindow(g_editor, FALSE);
+			EnableWindow(g_rateSlider, FALSE);
+		}
+		UpdateCharacterCount();
 		const wchar_t* formatName = task->videoFormat == 1 ? L"1080x1920 Shorts" :
 			(task->videoFormat == 2 ? L"1080x1080 square" : L"1920x1080 landscape");
 		SetStatus(generateNarration
@@ -6996,12 +7046,16 @@ namespace
 			{
 				const HRESULT error = HRESULT_FROM_WIN32(GetLastError());
 				g_videoGenerationRunning = false;
-				g_videoNarrationGeneration = false;
-				g_audioGenerationUsesKokoro = false;
-				g_audioGenerationUsesOpenVino = false;
-				if (task->generateNarration) StopAudioProgress(owner);
+				g_videoWavPath.clear();
+				if (g_videoNarrationGeneration)
+				{
+					g_videoNarrationGeneration = false;
+					g_audioGenerationUsesKokoro = false;
+					g_audioGenerationUsesOpenVino = false;
+					StopAudioProgress(owner);
+				}
 				if (task->generateNarration && !task->wavPath.empty()) DeleteFileW(task->wavPath.c_str());
-				EnableWindow(g_speechEngineCombo, TRUE);
+				EnableWindow(g_speechEngineCombo, !g_audioGenerationRunning);
 				EnableWindow(g_editor, TRUE);
 				EnableWindow(g_rateSlider, TRUE);
 				UpdateCharacterCount();
@@ -7145,11 +7199,17 @@ namespace
 	{
 		std::unique_ptr<VideoGenerationTask> completedTask(task);
 		g_videoGenerationRunning = false;
-		g_videoNarrationGeneration = false;
-		g_audioGenerationUsesKokoro = false;
-		g_audioGenerationUsesOpenVino = false;
-		if (task->generateNarration) StopAudioProgress(task->owner);
-		EnableWindow(g_speechEngineCombo, TRUE);
+		g_videoWavPath.clear();
+		g_videoStatus.clear();
+		// Still set only when speech generation failed
+		if (g_videoNarrationGeneration)
+		{
+			g_videoNarrationGeneration = false;
+			g_audioGenerationUsesKokoro = false;
+			g_audioGenerationUsesOpenVino = false;
+			StopAudioProgress(task->owner);
+		}
+		EnableWindow(g_speechEngineCombo, !g_audioGenerationRunning);
 		EnableWindow(g_editor, TRUE);
 		EnableWindow(g_rateSlider, TRUE);
 		UpdateCharacterCount();
@@ -7191,6 +7251,9 @@ namespace
 				if (!g_videoGenerationRunning && g_exportQueueRunning) StartNextQueuedExport(task->owner);
 				return;
 			}
+			// Without the CPU retry question above, the reason would never be shown
+			if (!(wavCanBeRetried && task->renderElapsedMilliseconds > 0))
+				MessageBoxW(task->owner, detail.c_str(), L"Could not create video", MB_OK | MB_ICONERROR);
 			if (g_exportQueueRunning) StartNextQueuedExport(task->owner);
 			return;
 		}
@@ -7839,6 +7902,7 @@ namespace
 		task->outputPath = std::move(outputPath);
 		task->durationSeconds = options.durationSeconds;
 		g_audioGenerationRunning = true;
+		g_audioOutputPath = task->outputPath;
 		g_songGenerationRunning = true;
 		g_audioGenerationUsesKokoro = false;
 		EnableWindow(g_generateButton, FALSE);
@@ -7953,6 +8017,7 @@ namespace
 
 	void GenerateAudio(HWND owner)
 	{
+		if (SpeechBusy()) return;
 		const int length = GetWindowTextLengthW(g_editor);
 		if (length <= 0)
 		{
@@ -8008,6 +8073,12 @@ namespace
 		{
 			return;
 		}
+		if (g_videoGenerationRunning && SameFile(path, g_videoWavPath))
+		{
+			MessageBoxW(owner, L"The video being rendered is reading that WAV file. Save the new audio under another name.",
+				L"File in use", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
 
 		std::unique_ptr<AudioGenerationTask> task(new (std::nothrow) AudioGenerationTask);
 		if (!task)
@@ -8042,9 +8113,10 @@ namespace
 		g_kokoroProgressTotal = 0;
 
 		g_audioGenerationRunning = true;
-		EnableWindow(g_generateButton, FALSE);
+		g_audioOutputPath = task->outputPath;
 		EnableWindow(g_previewButton, FALSE);
 		EnableWindow(g_speechEngineCombo, FALSE);
+		UpdateCharacterCount();
 		SetStatus(g_podcastMode ? L"Generating podcast dialogue with the selected speaker engines... 00:00 elapsed" :
 			(songLyrics ? L"Generating a spoken lyric demo (not singing)... 00:00 elapsed" :
 				(useKinyarwanda ? L"Generating Kinyarwanda speech on CPU... 00:00 elapsed" :
@@ -8636,9 +8708,25 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 	case VideoProgressMessage:
 	{
 		std::unique_ptr<std::wstring> status(reinterpret_cast<std::wstring*>(lParam));
-		SetStatus(status->c_str());
+		g_videoStatus = *status;
+		if (g_audioGenerationRunning) UpdateAudioProgressStatus();
+		else SetStatus(status->c_str());
 		return 0;
 	}
+	case VideoNarrationDoneMessage:
+		// The speech engine is free again while FFmpeg renders
+		if (g_videoNarrationGeneration)
+		{
+			g_videoNarrationGeneration = false;
+			g_audioGenerationUsesKokoro = false;
+			g_audioGenerationUsesOpenVino = false;
+			StopAudioProgress(window);
+			EnableWindow(g_speechEngineCombo, TRUE);
+			EnableWindow(g_editor, TRUE);
+			EnableWindow(g_rateSlider, TRUE);
+			UpdateCharacterCount();
+		}
+		return 0;
 	case WM_COMMAND:
 		switch (LOWORD(wParam))
 		{

@@ -1,7 +1,9 @@
 import argparse
+import os
 import re
 import sys
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -32,6 +34,11 @@ def split_text(text, max_chars=180):
 	if current:
 		chunks.append(current)
 	return chunks
+
+
+def parallel_jobs():
+	"""How many chunks to synthesize at once: one for every four processor threads."""
+	return max(1, min((os.cpu_count() or 1) // 4, 4))
 
 
 def change_speed(samples, speed):
@@ -112,15 +119,23 @@ def main():
 	if not sample_rate or sample_rate <= 0:
 		raise RuntimeError("The Kinyarwanda model has an invalid sample rate")
 
+	jobs = min(parallel_jobs(), len(chunks))
+	if jobs > 1:
+		# Share the cores between the chunks instead of giving every chunk all of them
+		torch.set_num_threads(max(1, torch.get_num_threads() // jobs))
+
+	def synthesize(chunk):
+		inputs = tokenizer(chunk, return_tensors="pt")
+		with torch.inference_mode():
+			return model(**inputs).waveform[0].cpu().numpy().astype(np.float32)
+
 	timings = []
-	with wave.open(args.output, "wb") as output:
+	with wave.open(args.output, "wb") as output, ThreadPoolExecutor(jobs) as pool:
 		output.setnchannels(1)
 		output.setsampwidth(2)
 		output.setframerate(24000)
-		for completed, chunk in enumerate(chunks, 1):
-			inputs = tokenizer(chunk, return_tensors="pt")
-			with torch.inference_mode():
-				audio = model(**inputs).waveform[0].cpu().numpy().astype(np.float32)
+		# map() hands the results back in script order
+		for completed, (chunk, audio) in enumerate(zip(chunks, pool.map(synthesize, chunks)), 1):
 			if audio.size == 0:
 				raise RuntimeError("The Kinyarwanda model returned empty audio")
 			if sample_rate != 24000:
